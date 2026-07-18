@@ -27,6 +27,25 @@ def _modinv(a: int, m: int) -> int:
     return x % m
 
 
+def _iroot(x: int, n: int) -> int:
+    """整数 n 次方根(下取整),用二分避免浮点丢精度。"""
+    if x < 0:
+        raise ValueError("负数开方")
+    if x == 0:
+        return 0
+    hi = 1
+    while hi ** n <= x:
+        hi <<= 1
+    lo = hi >> 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if mid ** n <= x:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 # ── RSA 攻击 ──────────────────────────────────────────────────────
 
 def _rsa_wiener(n: int, e: int) -> Optional[int]:
@@ -85,6 +104,8 @@ def _rsa_fermat(n: int) -> Optional[Tuple[int, int]]:
 def _rsa_common_modulus(n: int, e1: int, e2: int, c1: int, c2: int) -> Optional[int]:
     """共模攻击：相同 n，不同 e。"""
     g, s1, s2 = _egcd(e1, e2)
+    if g != 1:
+        return None  # gcd(e1,e2)!=1 时 c1^s1·c2^s2 = m^g 而非 m,无法直接恢复
     if s1 < 0:
         c1 = _modinv(c1, n)
         s1 = -s1
@@ -113,10 +134,14 @@ def _rsa_hastad(ciphertexts: List[Tuple[int, int, int]]) -> Optional[int]:
 
     result %= N
     # 开 e 次方根
-    m = round(result ** (1.0 / e))
-    for test in range(m - 2, m + 3):
-        if pow(test, e, ciphertexts[0][0]) == ciphertexts[0][2]:
-            return test
+    m = _iroot(result, e)
+    if m ** e == result:
+        return m
+    # 浮点根不可靠,改用整数根 ±小范围搜索兜底
+    for delta in range(-2, 3):
+        cand = m + delta
+        if cand >= 0 and cand ** e == result:
+            return cand
     return None
 
 
@@ -257,7 +282,7 @@ def _hash_length_extension(params: dict) -> str:
 
 # ── CBC 比特翻转 ──────────────────────────────────────────────────
 
-def _cbc_bit_flip(params: dict) -> str:
+def _cbc_bit_flip(params: dict, block_size: int = 16) -> str:
     """CBC 模式比特翻转攻击：修改密文块以影响解密后的明文。"""
     ciphertext_hex = params.get("ciphertext", "")
     block_index = params.get("block_index", 0)
@@ -272,14 +297,16 @@ def _cbc_bit_flip(params: dict) -> str:
         return f"错误: original_text 和 target_text 长度必须相同 ({len(original_text)} != {len(target_text)})"
 
     # 修改的是目标块的前一个块
-    target_block_start = block_index * 16
-    if target_block_start < 16 or target_block_start >= len(ct):
-        return f"错误: block_index={block_index} 超出范围"
+    target_block_start = block_index * block_size
+    prev_block_start = target_block_start - block_size
+    if target_block_start < 0 or target_block_start + block_size > len(ct) or prev_block_start < 0:
+        return None
+    if prev_block_start + block_size > len(ct):
+        return None
 
-    prev_block_start = target_block_start - 16
-    prev_block = bytearray(ct[prev_block_start:prev_block_start + 16])
+    prev_block = bytearray(ct[prev_block_start:prev_block_start + block_size])
 
-    for i in range(len(original_text)):
+    for i in range(min(len(original_text), block_size)):
         prev_block[i] ^= ord(original_text[i]) ^ ord(target_text[i])
 
     new_ct = ct[:prev_block_start] + bytes(prev_block) + ct[target_block_start:]
@@ -569,6 +596,15 @@ class CryptoAttacksTool(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "密码攻击的结构化结果",
+                    "fields": {
+                        "attack_type": "str # rsa/hash_extend/cbc_flip/vigenere/affine/atbash/modular",
+                        "success": "bool # 攻击是否成功",
+                        "recovered_key": "str # 恢复的密钥",
+                        "recovered_plaintext": "str # 恢复的明文",
+                    },
                 },
             },
         }

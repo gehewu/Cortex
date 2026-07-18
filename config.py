@@ -7,6 +7,11 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def get_project_root() -> str:
+    """返回项目根目录的绝对路径。"""
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 class Config:
     """应用配置管理 — 单例模式，支持环境变量覆盖 API Key 和延迟写入。
 
@@ -17,8 +22,6 @@ class Config:
     """
 
     _instance: Optional['Config'] = None
-    _config: dict = {}
-    _dirty: bool = False
     _lock: threading.Lock = threading.Lock()
 
     def __new__(cls, config_path: str = "./config.json"):
@@ -28,13 +31,21 @@ class Config:
             return cls._instance
 
     def __init__(self, config_path: str = "./config.json"):
-        if hasattr(self, '_initialized'):
-            return
-        self.config_path = config_path
+        with self._lock:
+            if hasattr(self, '_initialized'):
+                if config_path != self.config_path:
+                    logger.warning(
+                        "Config 已从 '%s' 初始化，忽略新的 config_path='%s'",
+                        self.config_path, config_path,
+                    )
+                return
+            self.config_path = os.path.abspath(config_path)
+            self._config: dict = {}
+            self._dirty: bool = False
+            self._initialized = True
         self._load_env_file()
         self._load_from_disk()
         self._override_api_keys_from_env()
-        self._initialized = True
 
     # ---- 静态初始化辅助 -----------------------------------------------
 
@@ -103,10 +114,12 @@ class Config:
         return cls(config_path).get_all().get("tool_config", {}).get(tool_name, {})
 
     def get_all(self) -> dict:
-        return self._config
+        with self._lock:
+            return dict(self._config)  # 返回浅拷贝，避免外部修改影响内部状态
 
     def get(self, key: str, default=None):
-        return self._config.get(key, default)
+        with self._lock:
+            return self._config.get(key, default)
 
     def set(self, key: str, value):
         """设置配置项（标记脏数据，需调用 flush() 持久化）。"""
@@ -125,6 +138,5 @@ class Config:
     @classmethod
     def reset_instance(cls):
         """重置单例（仅测试用）。"""
-        cls._instance = None
-        cls._config = {}
-        cls._dirty = False
+        with cls._lock:
+            cls._instance = None

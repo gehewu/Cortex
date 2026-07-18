@@ -90,7 +90,11 @@ def _recon(path: str) -> str:
         lines.append(f"入口点: 0x{entry:x}")
     elif _is_pe(data):
         pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-        machine = struct.unpack_from("<H", data, pe_off + 4)[0] if pe_off + 4 < len(data) else 0
+        # 校验 PE machine 字段边界（需 pe_off+4 到 pe_off+6 在 data 范围内）
+        if pe_off + 6 <= len(data):
+            machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+        else:
+            machine = 0
         arch_map = {0x14c: "x86", 0x8664: "x86-64", 0x1c0: "ARM", 0xaa64: "AArch64"}
         lines.append(f"格式: PE ({arch_map.get(machine, '未知')})")
     elif data[:4] in (b"\xfe\xed\xfa\xce", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"):
@@ -224,6 +228,7 @@ def _check_elf_protections_inline(data: bytes) -> str:
     e_phnum = struct.unpack_from("<H", data, 0x38 if data[4] == 2 else 0x2C)[0]
 
     nx = canary = pie = relro = rpath = False
+    has_interp = False  # PT_INTERP 存在则倾向 PIE(而非纯共享库)
 
     ph_off = e_phoff
     for _ in range(min(e_phnum, 128)):
@@ -240,11 +245,15 @@ def _check_elf_protections_inline(data: bytes) -> str:
             nx = not bool(p_flags & 1)
         if p_type == 0x6474e552:  # PT_GNU_RELRO
             relro = True
+        if p_type == 3:  # PT_INTERP — PIE 可执行文件通常带解释器段
+            has_interp = True
         ph_off += e_phentsize
 
     canary = b"__stack_chk_fail" in data
     e_type = struct.unpack_from("<H", data, 16)[0]
-    pie = (e_type == 3)
+    # e_type: 2=ET_EXEC(可执行), 3=ET_DYN(共享库或PIE)
+    # PIE 需结合 PT_INTERP 判断:有 INTERP 段则倾向 PIE,否则可能是纯共享库
+    pie = (e_type == 3 and has_interp)
     rpath = b"RPATH" in data or b"RUNPATH" in data
 
     prot = [
@@ -471,6 +480,10 @@ def _patch(path: str) -> str:
 class ReverseTools(BaseTool):
     """逆向工程工具集 — 侦查、反汇编、字符串分析、反调试检测。"""
 
+    @property
+    def tags(self):
+        return ("reverse", "analysis", "binary")
+
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "recon")
         path = arguments.get("path", "")
@@ -572,6 +585,15 @@ class ReverseTools(BaseTool):
                         },
                     },
                     "required": ["action", "path"],
+                },
+                "x-returns": {
+                    "description": "逆向分析的结构化结果",
+                    "fields": {
+                        "architecture": "str # 目标架构 (x86/x86_64/arm/mips)",
+                        "protection_level": "str # 保护等级 (low/medium/high)",
+                        "anti_debug_detected": "bool # 是否检测到反调试",
+                        "interesting_strings": "list # 感兴趣字符串",
+                    },
                 },
             },
         }

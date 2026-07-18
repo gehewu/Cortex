@@ -147,3 +147,100 @@ def load_all_skills() -> List[Dict]:
             continue
         skills.append(parsed)
     return skills
+
+
+def load_single_skill(skill_name: str) -> Optional[Dict]:
+    """加载单个 skill 的完整数据（含 frontmatter + body）。"""
+    filepath = os.path.join(SKILLS_DIR, skill_name, "SKILL.md")
+    if not os.path.isfile(filepath):
+        return None
+    return _parse_skill_md(filepath)
+
+
+# ── 结构化摘要提取（3.5 动态技能注入） ──
+
+def _extract_triggers(skill: Dict) -> str:
+    """从 skill 数据中提取触发条件。优先 frontmatter，否则自动提取。"""
+    if "triggers" in skill:
+        triggers = skill["triggers"]
+        if isinstance(triggers, list):
+            return ", ".join(triggers)
+        return str(triggers)
+    body = skill.get("body", "")
+    desc = skill.get("description", "")
+    keywords = []
+    for line in (desc + "\n" + body[:1500]).split("\n"):
+        line = line.strip()
+        if line.lower().startswith("use when") or line.lower().startswith("trigger"):
+            keywords.append(line[:120])
+    if not keywords:
+        keywords.append(desc[:120])
+    return "; ".join(keywords[:3]) if keywords else desc[:120]
+
+
+def _extract_methodology(skill: Dict) -> str:
+    """从 skill body 提取核心攻击方法论的简短摘要。"""
+    frontmatter_method = skill.get("methodology_summary", "")
+    if frontmatter_method:
+        return str(frontmatter_method)[:500]
+    body = skill.get("body", "")
+    lines = []
+    in_section = False
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if re.match(r"^##\s+(0\.|QUICK|DETECTION|CORE)", stripped, re.IGNORECASE):
+            in_section = True
+            continue
+        if in_section and re.match(r"^##\s", stripped):
+            break
+        if in_section and stripped and not stripped.startswith(">"):
+            lines.append(stripped)
+            if len("\n".join(lines)) > 500:
+                break
+    if not lines:
+        for line in body.split("\n"):
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and not stripped.startswith(">"):
+                lines.append(stripped)
+                if len("\n".join(lines)) > 400:
+                    break
+    return "\n".join(lines)[:500]
+
+
+def _extract_payloads(skill: Dict) -> str:
+    """从 skill body 提取首发 payload 列表。"""
+    frontmatter_payloads = skill.get("key_payloads", "")
+    if frontmatter_payloads:
+        if isinstance(frontmatter_payloads, list):
+            return ", ".join(frontmatter_payloads[:10])
+        return str(frontmatter_payloads)[:300]
+    body = skill.get("body", "")
+    payloads = []
+    in_code = False
+    for line in body[:2000].split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code and stripped and not stripped.startswith("#"):
+            if len(stripped) < 120 and len(payloads) < 6:
+                payloads.append(stripped)
+    return ", ".join(payloads[:6]) if payloads else ""
+
+
+def get_skill_summary(skill_name: str) -> Optional[Dict]:
+    """获取单个 skill 的结构化摘要 (name, triggers, methodology, payloads, tools)。"""
+    skill = load_single_skill(skill_name)
+    if not skill:
+        return None
+    tools = skill.get("tools", "")
+    if isinstance(tools, list):
+        tools = ", ".join(tools)
+    return {
+        "name": skill.get("name", skill_name),
+        "description": skill.get("description", "")[:150],
+        "triggers": _extract_triggers(skill),
+        "methodology": _extract_methodology(skill),
+        "payloads": _extract_payloads(skill),
+        "tools": str(tools) if tools else "",
+    }

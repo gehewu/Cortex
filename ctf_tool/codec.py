@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import codecs
 import re
 import urllib.parse
 import logging
@@ -83,7 +84,7 @@ def _encode_url(s: str) -> str:
 
 def _decode_unicode_escape(s: str) -> Optional[str]:
     try:
-        return s.encode("utf-8").decode("unicode_escape")
+        return codecs.decode(s, "unicode_escape")
     except Exception:
         return None
 
@@ -172,19 +173,19 @@ def _decode_binary(s: str) -> Optional[str]:
     try:
         s = s.strip()
         parts = re.split(r"\s+", s)
-        chars = []
+        byte_vals = []
         for p in parts:
             if set(p) <= {"0", "1"}:
-                chars.append(chr(int(p, 2)))
+                byte_vals.append(int(p, 2))
             else:
                 return None
-        return "".join(chars)
+        return bytes(byte_vals).decode("utf-8", errors="replace")
     except Exception:
         return None
 
 
 def _encode_binary(s: str) -> str:
-    return " ".join(format(ord(c), "08b") for c in s)
+    return " ".join(format(b, "08b") for b in s.encode("utf-8"))
 
 
 def _decode_octal(s: str) -> Optional[str]:
@@ -203,7 +204,7 @@ def _decode_octal(s: str) -> Optional[str]:
 
 
 def _encode_octal(s: str) -> str:
-    return " ".join(format(ord(c), "03o") for c in s)
+    return " ".join(format(b, "03o") for b in s.encode("utf-8"))
 
 
 def _decode_decimal(s: str) -> Optional[str]:
@@ -467,6 +468,15 @@ class CodecTool(BaseTool):
                         },
                     },
                     "required": ["operation", "content"],
+                },
+                "x-returns": {
+                    "description": "编解码操作的结构化结果",
+                    "fields": {
+                        "decoded_text": "str # 解码后文本",
+                        "encoding_type": "str # base64/base32/hex/url/html/rot13/morse/caesar/xor",
+                        "is_valid": "bool # 解码/编码是否成功",
+                        "decoded_length": "int # 解码后字符数",
+                    },
                 },
             },
         }

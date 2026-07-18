@@ -312,13 +312,17 @@ def cmd_import(args):
                     )
                     total += 1
                 except Exception:
-                    ids = [doc.get("id", "")] if doc.get("id") else []
-                    instance._add(
-                        contents=[content],
-                        metadatas=[metadata],
-                        ids=ids,
-                    )
-                    total += 1
+                    import uuid
+                    fallback_id = doc.get("id") or f"import_{uuid.uuid4().hex[:12]}"
+                    try:
+                        instance._add(
+                            contents=[content],
+                            metadatas=[metadata],
+                            ids=[fallback_id],
+                        )
+                        total += 1
+                    except Exception as e2:
+                        print(f"  警告: 导入文档失败 (ID={fallback_id}): {e2}")
         except Exception as e:
             print(f"导入 {col_name} 失败: {e}")
 
@@ -374,6 +378,43 @@ def cmd_reset(args):
         print(f"种子数据导入失败: {e}")
 
 
+def cmd_metaprompt_review(_args):
+    """查看所有 Prompt 弱点记录。"""
+    from rag.memory_base import MemorySystem
+
+    print("\n=== Prompt 弱点分析记录 ===\n")
+    try:
+        ms = MemorySystem()
+        text = ms.get_prompt_weaknesses_for_review(limit=50)
+        print(text)
+    except Exception as e:
+        print(f"获取弱点记录失败: {e}")
+
+
+def cmd_metaprompt_optimize(args):
+    """LLM 审查所有弱点 → 生成 Prompt 优化方案。"""
+    from rag.memory_base import MemorySystem
+    from agent.prompt_optimizer import PromptOptimizer
+
+    print(f"\n=== 生成 Prompt 优化方案 ===\n")
+    wtype = args.type or ""
+    if wtype:
+        print(f"过滤类型: {wtype}")
+
+    try:
+        ms = MemorySystem()
+        optimizer = PromptOptimizer(ms)
+        print("正在分析弱点并生成优化建议（需要 LLM 调用，请稍候）...\n")
+        result = optimizer.generate_optimization(
+            weakness_type=wtype, limit=50,
+        )
+        print(result)
+        print("\n---")
+        print("提示: 以上方案供人工审查，建议逐条评估后手动应用修改。")
+    except Exception as e:
+        print(f"生成优化方案失败: {e}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="python cli.py",
@@ -422,6 +463,19 @@ def main():
     sp_reset.add_argument("-f", "--force", action="store_true",
                           help="跳过确认提示")
     sp_reset.set_defaults(func=cmd_reset)
+
+    # metaprompt 命令
+    sp_mp = subparsers.add_parser("metaprompt", help="Meta-Prompting Prompt 优化分析")
+    mp_sub = sp_mp.add_subparsers(dest="mp_action", help="操作类型")
+
+    mp_sub.add_parser("review", help="查看所有 Prompt 弱点记录").set_defaults(func=cmd_metaprompt_review)
+
+    sp_optimize = mp_sub.add_parser("optimize", help="LLM 生成 Prompt 优化方案")
+    sp_optimize.add_argument("-t", "--type", default="",
+                            choices=["", "format_violation", "repetition", "hallucination",
+                                     "missing_context", "strategy_bias"],
+                            help="按弱点类型过滤 (默认全部)")
+    sp_optimize.set_defaults(func=cmd_metaprompt_optimize)
 
     args = parser.parse_args()
 

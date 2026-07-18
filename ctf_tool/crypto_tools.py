@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # ═══════════════════════════════════════════════════════════════════
 
 _ENCODING_PATTERNS = [
-    (r"^[A-Za-z0-9+/]{20,}={0,2}$", "Base64"),
+    (r"^[A-Za-z0-9+/]{20,}={0,2}$", "Base64 (宽松)"),
     (r"^[A-Z2-7]{20,}={0,6}$", "Base32"),
     (r"^[A-Za-z0-9!#$%&()*+,\-./:;<=>?@[\]^_`{|}~]{20,}$", "Base85"),
     (r"^[0-9a-fA-F]{16,}$", "Hex (十六进制)"),
@@ -298,9 +298,9 @@ def _xor_crack(ciphertext: str) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def _caesar_brute(ciphertext: str) -> str:
-    """凯撒密码暴力枚举 (所有 25 个移位)。"""
+    """凯撒密码暴力枚举 (所有 26 个移位, 含 shift=0)。"""
     lines = ["=== 凯撒密码爆破 ===", ""]
-    for shift in range(1, 26):
+    for shift in range(26):
         result = []
         for c in ciphertext:
             if "A" <= c <= "Z":
@@ -331,12 +331,12 @@ _MORSE_REV = {v: k for k, v in _MORSE_MAP.items()}
 
 def _morse_decode(text: str) -> str:
     """Morse 电码解码。"""
-    # 标准化分隔符
+    # 标准化分隔符:同时支持空格和斜杠
     text = text.strip()
-    separator = " " if " " in text else "/"
-    chars = text.split(separator)
+    parts = re.split(r"[\s/]+", text)
+    parts = [p for p in parts if p]
     result = []
-    for c in chars:
+    for c in parts:
         c = c.strip()
         if c in _MORSE_REV:
             result.append(_MORSE_REV[c])
@@ -520,6 +520,10 @@ def _entropy(data) -> float:
 class CryptoTools(BaseTool):
     """密码学分析工具 — 密码识别、频率分析、XOR 破解、Hash 识别。"""
 
+    @property
+    def tags(self):
+        return ("crypto", "analysis", "identification")
+
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "identify")
         text = arguments.get("text", "") or arguments.get("ciphertext", "")
@@ -614,6 +618,14 @@ class CryptoTools(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "密码分析的结构化结果",
+                    "fields": {
+                        "cipher_type": "str # 密码/编码类型",
+                        "possible_hashes": "list # 可能的哈希类型",
+                        "is_multi_layer": "bool # 是否多层编码",
+                    },
                 },
             },
         }

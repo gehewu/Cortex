@@ -152,7 +152,7 @@ _KEYWORD_MAP: List[Tuple[str, str, float]] = [
     (r"base64|base32|base16|编码|decode|encode", "crypto", 0.6),
     (r"密码|密码学|crypto", "crypto", 0.8),
     (r"low.?exponent|wiener|fermat|hastad|共模|广播", "crypto", 0.9),
-    (r"模运算|mod|模逆|欧拉|phi", "crypto", 0.7),
+    (r"模运算|\bmod\b|模逆|欧拉|phi", "crypto", 0.7),
     (r"素数|质数|factor|分解|factorization", "crypto", 0.8),
     (r"openssl|ssl|tls|certificate", "crypto", 0.7),
     # Stego
@@ -168,7 +168,7 @@ _KEYWORD_MAP: List[Tuple[str, str, float]] = [
     (r"取证|forensics|forensic", "forensics", 0.9),
     (r"流量|pcap|pcapng|抓包|数据包|packet", "forensics", 0.9),
     (r"内存|memory|mem|dump|volatility", "forensics", 0.9),
-    (r"磁盘|disk|image|镜像|ntfs|fat|ext", "forensics", 0.8),
+    (r"磁盘|disk|image|镜像|ntfs|fat|\bext\d?\b", "forensics", 0.8),
     (r"注册表|registry|hive|evtx|日志|log", "forensics", 0.8),
     (r"恢复|recover|carve|文件恢复", "forensics", 0.8),
     (r"tshark|wireshark|binwalk|foremost|strings", "forensics", 0.8),
@@ -204,7 +204,8 @@ def _classify_by_files(files: List[str]) -> Dict[str, float]:
         ext = os.path.splitext(f)[1].lower()
         if ext in _EXTENSION_MAP:
             for cat in _EXTENSION_MAP[ext]:
-                scores[cat] = scores.get(cat, 0) + 0.4
+                # clamp 到 [0, 1] 防止多文件累加超过 1.0
+                scores[cat] = min(1.0, scores.get(cat, 0) + 0.4)
     return scores
 
 
@@ -245,7 +246,8 @@ def classify(description: str = "", files: Optional[List[str]] = None,
             file_scores.get(cat, 0) * 0.3 +
             conn_scores.get(cat, 0) * 0.1
         )
-        combined[cat] = round(score, 2)
+        # 最终返回前 clamp 到 [0, 1] 防止置信度超过 100%
+        combined[cat] = round(min(1.0, score), 2)
 
     # 按得分排序
     sorted_cats = sorted(combined.items(), key=lambda x: -x[1])
@@ -310,6 +312,10 @@ def _format_classification(result: Dict) -> str:
 
 class ChallengeClassifier(BaseTool):
     """题型自动识别 — 根据题目描述/附件后缀/连接特征自动判断 CTF 题目类型。"""
+
+    @property
+    def tags(self):
+        return ("analysis", "classification", "meta")
 
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "classify")
@@ -387,6 +393,15 @@ class ChallengeClassifier(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "CTF 题目分类的结构化结果",
+                    "fields": {
+                        "category": "str # 主分类 web/pwn/reverse/crypto/stego/forensics/mobile/misc",
+                        "subcategory": "str # 子类型 (如 sqli/ssti/xss)",
+                        "confidence": "str # 置信度 (high/medium/low)",
+                        "recommended_tools": "list # 推荐工具链",
+                    },
                 },
             },
         }

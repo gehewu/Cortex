@@ -3,9 +3,11 @@
 import socket
 import json
 import logging
+import random
 import re
+import string
 from typing import Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from ctf_tool.base_tool import BaseTool
 
@@ -18,6 +20,13 @@ try:
 except ImportError:
     _requests = None
 
+try:
+    import dns.resolver as _dns
+    _HAS_DNS = True
+except ImportError:
+    _dns = None
+    _HAS_DNS = False
+
 
 def _http_request(method: str, url: str, **kwargs) -> str:
     if _requests is None:
@@ -27,6 +36,7 @@ def _http_request(method: str, url: str, **kwargs) -> str:
         method = method.upper()
         resp = _requests.request(method, url, timeout=timeout,
                                  allow_redirects=True, **kwargs)
+        resp.encoding = resp.apparent_encoding or 'utf-8'
         lines = [
             f"HTTP {resp.status_code} {len(resp.content)} bytes",
             f"URL: {resp.url}",
@@ -52,17 +62,31 @@ def _http_request(method: str, url: str, **kwargs) -> str:
 def _dns_lookup(hostname: str, record_type: str = "A") -> str:
     try:
         results = []
-        if record_type.upper() in ("A", "AAAA"):
+        rt = record_type.upper()
+        if rt in ("A", "AAAA"):
             info = socket.getaddrinfo(hostname, 0)
             seen = set()
+            # 按 family 过滤:getaddrinfo 返回的结果按 socket.AF_INET/AF_INET6 筛
+            want_family = socket.AF_INET6 if rt == "AAAA" else socket.AF_INET
             for family, _st, _proto, _cn, sa in info:
+                if family != want_family:
+                    continue
                 ip = sa[0]
                 if ip not in seen:
                     family_name = "IPv6" if family == socket.AF_INET6 else "IPv4"
                     results.append(f"  {family_name}: {ip}")
                     seen.add(ip)
+        elif rt in ("TXT", "MX", "CNAME", "NS", "SRV"):
+            # 对 TXT/MX/CNAME/NS/SRV 记录,优先用 dnspython
+            if _HAS_DNS:
+                answers = _dns.resolve(hostname, rt)
+                records = [str(r) for r in answers]
+                for rec in records:
+                    results.append(f"  {rt}: {rec}")
+            else:
+                results.append(f"  {rt} 查询需要额外库 (pip install dnspython)，当前仅支持 A/AAAA 记录")
         else:
-            results.append(f"  SRV/TXT/MX 查询需要额外库，当前仅支持 A/AAAA 记录")
+            results.append(f"  不支持的记录类型: {record_type}")
         if not results:
             return f"DNS 查询无结果: {hostname}"
         return f"DNS {record_type} 记录 for {hostname}:\n" + "\n".join(results)
@@ -82,6 +106,8 @@ def _tcp_port_check(host: str, ports: str, timeout: int = 3) -> str:
                 port_list.extend(range(int(a), int(b) + 1))
             else:
                 port_list.append(int(part))
+        # 若截断,记录并返回提示
+        truncated = len(port_list) > 100
         port_list = port_list[:100]  # 最多扫 100 个
         open_ports = []
         for port in port_list:
@@ -93,6 +119,10 @@ def _tcp_port_check(host: str, ports: str, timeout: int = 3) -> str:
                 if result == 0:
                     # 尝试读取 banner
                     try:
+                        if port in (443, 8443):
+                            # HTTPS 端口 banner 抓取需 TLS,跳过明文
+                            open_ports.append(f"  {port}/tcp  open  (HTTPS/TLS, 跳过明文 banner)")
+                            continue
                         bs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         bs.settimeout(2)
                         bs.connect((host, port))
@@ -104,9 +134,12 @@ def _tcp_port_check(host: str, ports: str, timeout: int = 3) -> str:
                         open_ports.append(f"  {port}/tcp  open")
             except Exception:
                 pass
+        header = "端口检测完成:"
+        if truncated:
+            header += f" [警告: 端口数超过 100,已截断,仅扫描前 100 个]"
         if not open_ports:
-            return f"端口检测完成: 未发现开放端口 (扫描范围: {ports})"
-        return f"端口检测完成:\n" + "\n".join(open_ports)
+            return f"{header} 未发现开放端口 (扫描范围: {ports})"
+        return f"{header}\n" + "\n".join(open_ports)
     except Exception as e:
         return f"端口检测失败: {e}"
 
@@ -146,14 +179,31 @@ def _dir_bruteforce(base_url: str, wordlist: Optional[List[str]] = None,
     exts = extensions or _COMMON_EXTENSIONS
     found = []
     try:
+        # 爆破前先请求随机路径建软 404 基线
+        rand_path = "".join(random.choices(string.ascii_lowercase, k=12))
+        soft_404_len = 0
+        soft_404_status = 0
+        try:
+            r_404 = _requests.get(urljoin(base_url + "/", rand_path),
+                                  timeout=timeout, allow_redirects=False)
+            soft_404_len = len(r_404.text)
+            soft_404_status = r_404.status_code
+        except Exception:
+            pass
         for word in words:
             for ext in exts:
                 path = word + ext
                 url = f"{base_url}/{path}"
                 try:
                     r = _requests.get(url, timeout=timeout, allow_redirects=False)
-                    if r.status_code in (200, 301, 302, 401, 403, 500):
+                    # 从"找到"列表去掉 500 (500 是服务器错误不是找到)
+                    if r.status_code in (200, 301, 302, 401, 403):
                         size = len(r.content)
+                        # 软 404 检测:若响应长度接近 soft_404_len(±50)且状态码相同,视为软 404 跳过
+                        if (soft_404_len and soft_404_status
+                                and r.status_code == soft_404_status
+                                and abs(size - soft_404_len) <= 50):
+                            continue
                         found.append(f"  {r.status_code:3d}  {size:>8}B  {url}")
                         if len(found) >= max_results:
                             break
@@ -283,6 +333,17 @@ class NetworkTool(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "网络请求/扫描的结构化结果",
+                    "fields": {
+                        "status_code": "int # HTTP 状态码 (仅 http)",
+                        "content_length": "int # 响应体字节数 (仅 http)",
+                        "server": "str # 服务器类型 (nginx/apache/IIS)",
+                        "open_ports": "list # 开放端口列表 (仅 port_scan)",
+                        "found_paths": "list # 发现路径 (仅 dir_brute)",
+                        "dns_records": "list # DNS 解析记录 (仅 dns)",
+                    },
                 },
             },
         }

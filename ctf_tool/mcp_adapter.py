@@ -113,8 +113,9 @@ class MCPServerAdapter(BaseTool):
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": {
-                        "properties": tool.inputSchema,
-                        "required": list(tool.inputSchema.keys()),
+                        "type": "object",
+                        "properties": tool.inputSchema.get("properties", {}),
+                        "required": tool.inputSchema.get("required", []),
                     },
                 }
                 for tool in response.tools
@@ -198,15 +199,25 @@ class MCPServerAdapter(BaseTool):
         try:
             # 调用工具
             result = await self.session.call_tool(tool_name, arguments)
-            return result.content, ""
+            if hasattr(result, "content") and isinstance(result.content, list):
+                output = "\n".join(getattr(c, "text", str(c)) for c in result.content)
+            else:
+                output = str(result)
+            return output, ""
         except Exception as e:
             logger.error(f"MCP工具执行失败: {str(e)}")
             return "", f"MCP工具执行错误: {str(e)}"
 
     @property
     def function_config(self) -> Dict:
-        """实现BaseTool要求的属性 - 返回适配器本身的配置"""
-        return {}
+        """实现BaseTool要求的属性 - 返回适配器本身的配置。MCP适配器的实际工具通过 get_tool_configs() 暴露。"""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.__class__.__name__,
+                "description": f"MCP适配器 (服务: {self.server_name}, 已加载 {len(self.tools)} 个工具)",
+            },
+        }
 
     def get_tool_configs(self) -> List[Dict]:
         """为每个MCP工具生成函数配置"""
@@ -232,7 +243,10 @@ class MCPServerAdapter(BaseTool):
         """清理资源，关闭连接，取消所有待处理任务。"""
         try:
             # 取消所有待完成的任务
-            pending = asyncio.all_tasks(self.loop)
+            try:
+                pending = asyncio.all_tasks()
+            except TypeError:
+                pending = asyncio.all_tasks(self.loop)
             for task in pending:
                 task.cancel()
             if pending:

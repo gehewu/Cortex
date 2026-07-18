@@ -1,8 +1,20 @@
-# 配置文件（含 API Key 等敏感信息）
-config.json
-config_template.json
+﻿# ============================================================
+# Cortex .gitignore
+# ============================================================
+# 配置说明：
+#   - config.json 含真实 API Key，已忽略，请勿提交
+#   - 使用 config.example.json 作为模板，复制为 config.json 后填入自己的 Key
+#   - 也可通过环境变量 LLM_API_KEY / LLM_API_KEY_<NAME> 覆盖 API Key
+# ============================================================
 
-# Python
+# ── 敏感配置（最重要） ──
+config.json
+.env
+.env.*
+*.pem
+*.key
+
+# ── Python ──
 __pycache__/
 *.pyc
 *.pyo
@@ -10,34 +22,71 @@ __pycache__/
 dist/
 build/
 
-# 环境
-.env
-.venv
+# ── 虚拟环境 ──
+.venv/
 venv/
+env/
 
-# 日志
-logs/
-*.log
+# ── 数据库与持久化数据 ──
+data/
+*.db
+*.db-wal
+*.db-shm
 
-# 向量数据库
+# ── 向量数据库（ChromaDB） ──
 rag_db/
 rag_db_backup/
 
-# 缓存
+# ── 用户输入与生成物 ──
+question.txt
+scope.txt
+writeups/
+reports/
+attachments/
+checkpoints/
+
+# ── 日志 ──
+logs/
+*.log
+
+# ── 缓存与临时文件 ──
+*.tmp
+*.migrated
 tool_embeddings_cache.json
+semantic_cache.json
+tool_classification_backup.json
+benchmark_run.log
 
-# 操作系统
-.DS_Store
-Thumbs.db
+# ── LLM 自主生成工具缓存 ──
+generated_tools/
 
-# IDE
+# ── 前端构建产物 ──
+webui/frontend/node_modules/
+webui/frontend/dist/
+webui/frontend/.vite/
+
+# ── IDE 与编辑器 ──
 .idea/
 .vscode/
+.trae/
 *.swp
 *.swo
+*~
 
-# 附件
-attachments/
+# ── 操作系统 ──
+.DS_Store
+Thumbs.db
+desktop.ini
 
-# 临时文件
-*.tmp
+# ── 开发过程内部文档（不公开） ──
+论文.md
+毕业论文.md
+建议.txt
+suggestion.txt
+审计报告.txt
+算法审查.txt
+优化方案.txt
+
+# ── 一次性迁移脚本与误创建文件 ──
+_migrate_port.py
+=1.0.0

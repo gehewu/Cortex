@@ -111,7 +111,7 @@ class BaseVectorStore:
             logger.info(f"向量存储集合 '{self.collection_name}' 初始化完成")
         except Exception as e:
             logger.error(f"向量存储 '{self.collection_name}' 初始化失败: {str(e)}")
-            raise
+            self.collection = None
 
     def get_embeddings(self, texts: List[str]) -> List[List[float]]:
         """获取文本的嵌入向量"""
@@ -120,14 +120,20 @@ class BaseVectorStore:
             return [item["embedding"] for item in response.data]
         except Exception as e:
             logger.error(f"获取嵌入向量失败: {e}")
-            raise
+            return []
 
     def _add(
         self, contents: List[str], metadatas: List[Dict[str, Any]], ids: List[str]
     ):
-        """向集合中添加文档（底层方法）"""
+        """向集合中添加文档（底层方法）。向量存储不可用或 LLM 失败时静默跳过。"""
+        if self.collection is None:
+            logger.warning(f"向量存储集合 '{self.collection_name}' 未初始化，跳过添加")
+            return
         try:
             embeddings = self.get_embeddings(contents)
+            if not embeddings or len(embeddings) != len(contents):
+                logger.warning("获取嵌入向量失败，跳过添加")
+                return
             self.collection.add(
                 documents=contents,
                 embeddings=embeddings,
@@ -139,12 +145,14 @@ class BaseVectorStore:
             )
         except Exception as e:
             logger.error(f"向集合 '{self.collection_name}' 添加条目失败: {str(e)}")
-            raise
 
     def _search(
         self, query: str, n_results: int = 3, filters: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """在集合中搜索相关文档（底层方法，纯向量检索）。"""
+        if self.collection is None:
+            logger.warning(f"集合 '{self.collection_name}' 未初始化，跳过搜索")
+            return []
         try:
             query_embedding = self.get_embeddings([query])[0]
             results = self.collection.query(
@@ -185,6 +193,10 @@ class BaseVectorStore:
             bm25_weight: BM25 分数权重 (0-1), 向量权重为 1-bm25_weight
             use_reranker: 是否使用 LLM 重排序
         """
+        if self.collection is None:
+            logger.warning(f"集合 '{self.collection_name}' 未初始化，跳过混合检索")
+            return []
+
         # 1. 向量检索（取更多结果用于融合）
         vector_n = max(n_results * 3, 10)
         vector_results = self._search(query, n_results=vector_n, filters=filters)
@@ -223,13 +235,17 @@ class BaseVectorStore:
 
         return top_results[:n_results]
 
-    def _rerank(self, query: str, results: List[Dict]) -> List[Dict]:
-        """LLM 重排序：用 LLM 评估每个结果与查询的相关性。"""
+    def _rerank(self, query: str, results: List[Dict], max_rerank: int = 6) -> List[Dict]:
+        """LLM 重排序：用 LLM 评估每个结果与查询的相关性（限制重排序数量以控制成本）。"""
         if not results:
             return results
 
+        # 仅对前 max_rerank 个结果进行 LLM 重排序
+        to_rerank = results[:max_rerank]
+        rest = results[max_rerank:]
+
         scored = []
-        for result in results:
+        for result in to_rerank:
             content = result["content"][:500]  # 截断以免超出 LLM 上下文
             prompt = (
                 "你是一个检索重排序模型。请评估以下搜索结果与用户查询的相关性。\n"
@@ -254,14 +270,21 @@ class BaseVectorStore:
             result["rerank_score"] = llm_score
             scored.append(result)
 
+        # 未参与重排序的结果直接追加（用 hybrid_score 作为 rerank_score）
+        for result in rest:
+            result["rerank_score"] = result.get("hybrid_score", result.get("relevance_score", 0.5))
+            scored.append(result)
+
         scored.sort(key=lambda x: x["rerank_score"], reverse=True)
         return scored
 
     def delete_collection(self):
         """删除整个集合"""
+        if self.client is None:
+            logger.warning("向量存储客户端未初始化，跳过删除")
+            return
         try:
             self.client.delete_collection(name=self.collection_name)
             logger.info(f"集合 '{self.collection_name}' 已被删除")
         except Exception as e:
             logger.error(f"删除集合 '{self.collection_name}' 失败: {str(e)}")
-            raise

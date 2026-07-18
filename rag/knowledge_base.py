@@ -1,4 +1,5 @@
 import logging
+import time
 import hashlib
 from datetime import datetime
 from rag.rag_service import BaseVectorStore
@@ -33,7 +34,7 @@ class KnowledgeBase(BaseVectorStore):
             "timestamp": datetime.now().isoformat(),
         }
         
-        doc_id = hashlib.md5(content.encode()).hexdigest()
+        doc_id = hashlib.md5((content + str(time.time_ns())).encode()).hexdigest()
         self._add(contents=[content], metadatas=[metadata], ids=[doc_id])
         return doc_id
 
@@ -46,7 +47,7 @@ class KnowledgeBase(BaseVectorStore):
             "tags": tags_str,  # 转换为逗号分隔的字符串
             "timestamp": datetime.now().isoformat(),
         }
-        doc_id = hashlib.md5(content.encode()).hexdigest()
+        doc_id = hashlib.md5((content + str(time.time_ns())).encode()).hexdigest()
         self._add(contents=[content], metadatas=[metadata], ids=[doc_id])
         return doc_id
 
@@ -61,18 +62,26 @@ class KnowledgeBase(BaseVectorStore):
             hybrid: 是否使用混合检索（BM25 + 向量），默认开启
             use_reranker: 是否使用 LLM 重排序（默认关闭，速度较慢）
         """
-        if hybrid:
-            return self._hybrid_search(query, n_results, filters, use_reranker=use_reranker)
-        return self._search(query, n_results, filters)
+        try:
+            if hybrid:
+                return self._hybrid_search(query, n_results, filters, use_reranker=use_reranker)
+            return self._search(query, n_results, filters)
+        except Exception as e:
+            logger.warning(f"知识库搜索失败 (不影响核心流程): {e}")
+            return []
 
     def get_relevant_knowledge(self, query: str, n_results: int = 3) -> str:
         """获取格式化的相关知识，用于构建提示"""
-        logger.debug("查询： %s", query)
-        results = self.search_knowledge(query, n_results, hybrid=True)
-        if not results:
-            return "从知识库中未找到相关信息。"
+        try:
+            logger.debug("查询： %s", query)
+            results = self.search_knowledge(query, n_results, hybrid=True)
+            if not results:
+                return "从知识库中未找到相关信息。"
 
-        knowledge_text = "相关知识仅供参考:\n"
-        for i, result in enumerate(results, 1):
-            knowledge_text += f"{i}. {result['content']}\n"
-        return knowledge_text
+            knowledge_text = "相关知识仅供参考:\n"
+            for i, result in enumerate(results, 1):
+                knowledge_text += f"{i}. {result['content']}\n"
+            return knowledge_text
+        except Exception as e:
+            logger.warning(f"获取相关知识失败 (不影响核心流程): {e}")
+            return "从知识库中未找到相关信息。"

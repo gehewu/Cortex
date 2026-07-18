@@ -57,10 +57,17 @@ def _apk_decompile(apk_path: str, output_dir: str = "apk_output") -> str:
             )
             if result.returncode == 0:
                 lines.append(f"apktool 反编译成功: {apktool_out}/")
-                # 检查 smali
-                smali_dir = os.path.join(apktool_out, "smali")
-                if os.path.isdir(smali_dir):
-                    smali_count = sum(1 for f in os.listdir(smali_dir) if f.endswith(".smali"))
+                # 检查 smali（遍历所有 smali_classes* 目录的子目录）
+                smali_count = 0
+                for entry in sorted(os.listdir(apktool_out)):
+                    if not entry.startswith("smali"):
+                        continue
+                    smali_dir = os.path.join(apktool_out, entry)
+                    if not os.path.isdir(smali_dir):
+                        continue
+                    for _root_dir, _dirs, files in os.walk(smali_dir):
+                        smali_count += sum(1 for f in files if f.endswith(".smali"))
+                if smali_count:
                     lines.append(f"  smali 文件数: {smali_count}")
             else:
                 lines.append(f"apktool 反编译失败: {result.stderr[:200]}")
@@ -75,6 +82,17 @@ def _apk_decompile(apk_path: str, output_dir: str = "apk_output") -> str:
         return "错误: 未安装 jadx 或 apktool，无法反编译 APK"
 
     return "\n".join(lines)
+
+
+def _parse_axml(manifest_bytes: bytes):
+    """尝试用 androguard 解析二进制 AXML。成功返回 XML 字符串,否则 None。"""
+    try:
+        from androguard.core.bytecodes.axml import AXMLPrinter
+        return AXMLPrinter(manifest_bytes).get_xml().decode("utf-8", "replace")
+    except ImportError:
+        return None
+    except Exception:
+        return None
 
 
 def _analyze_manifest(apk_path: str) -> str:
@@ -142,19 +160,29 @@ def _analyze_manifest(apk_path: str) -> str:
 
     # 检查常见安全配置（二进制 AXML 使用字符串池存储，完整属性语法不连续出现）
     lines.append("\n=== 安全检查 ===")
-    manifest_str = manifest_xml.decode("utf-8", errors="replace")
+
+    # 优先尝试用 androguard 结构化解析二进制 AXML
+    parsed_xml = _parse_axml(manifest_xml)
+    if parsed_xml is not None:
+        manifest_str = parsed_xml
+        axml_note = ""
+    else:
+        # 无 androguard,退回原始字节做字面匹配但加告警
+        manifest_str = manifest_xml.decode("utf-8", errors="replace")
+        axml_note = " (注: AXML 未结构化解析,结果可能有误报 — 安装 androguard 可改善)"
+
     checks = [
-        ("debuggable", "true", "⚠ debuggable=true — APK 可调试"),
-        ("allowBackup", "true", "⚠ allowBackup=true — 允许备份"),
-        ("usesCleartextTraffic", "true", "⚠ 允许明文 HTTP 流量"),
-        ("exported", "true", "提示: 存在导出组件 — 检查可能被外部调用"),
-        ("networkSecurityConfig", None, "提示: 使用自定义网络安全配置"),
+        ("android:debuggable", "true", "⚠ debuggable=true — APK 可调试"),
+        ("android:allowBackup", "true", "⚠ allowBackup=true — 允许备份"),
+        ("android:usesCleartextTraffic", "true", "⚠ 允许明文 HTTP 流量"),
+        ("android:exported", "true", "提示: 存在导出组件 — 检查可能被外部调用"),
+        ("android:networkSecurityConfig", None, "提示: 使用自定义网络安全配置"),
         ("protectionLevel", "normal", "提示: 低保护级别权限"),
     ]
     for attr, val, desc in checks:
         if attr in manifest_str:
-            if val is None or val in manifest_str:
-                lines.append(f"  {desc}")
+            if val is None or f'{attr}="{val}"' in manifest_str or f"{attr}={val}" in manifest_str:
+                lines.append(f"  {desc}{axml_note}")
 
     return "\n".join(lines)
 
@@ -220,6 +248,10 @@ def _extract_resources(apk_path: str, pattern: str = "", output_dir: str = "apk_
 class AndroidTools(BaseTool):
     """Android 逆向工具 — APK 反编译、清单分析、资源提取。"""
 
+    @property
+    def tags(self):
+        return ("android", "reverse", "mobile")
+
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "decompile")
         path = arguments.get("path", "")
@@ -280,6 +312,16 @@ class AndroidTools(BaseTool):
                         },
                     },
                     "required": ["action", "path"],
+                },
+                "x-returns": {
+                    "description": "Android APK 分析的结构化结果",
+                    "fields": {
+                        "permissions": "list # 权限列表",
+                        "activities": "list # 入口 Activity",
+                        "services": "list # 后台 Service",
+                        "is_debuggable": "bool # debuggable 标志",
+                        "has_native_code": "bool # 是否含 .so 文件",
+                    },
                 },
             },
         }

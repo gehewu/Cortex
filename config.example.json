@@ -1,0 +1,94 @@
+{
+    "_comment": "Cortex 配置模板 — 复制为 config.json 后填入你自己的 API Key。切勿将真实 config.json 提交到版本控制。",
+
+    "llm": {
+        "analyzer": {
+            "model": "openai/deepseek-v4-flash",
+            "api_key": "",
+            "api_base": "https://api.deepseek.com"
+        },
+        "solve_agent": {
+            "model": "openai/deepseek-v4-flash",
+            "api_key": "",
+            "api_base": "https://api.deepseek.com"
+        },
+        "pre_processor": {
+            "model": "openai/deepseek-v4-flash",
+            "api_key": "",
+            "api_base": "https://api.deepseek.com"
+        },
+        "embedding": {
+            "model": "openai/Qwen/Qwen3-VL-Embedding-8B",
+            "api_key": "",
+            "api_base": "https://api.siliconflow.cn/v1"
+        },
+        "voter": {
+            "model": "openai/deepseek-v4-flash",
+            "api_key": "",
+            "api_base": "https://api.deepseek.com"
+        },
+        "deep_voter": {
+            "model": "openai/deepseek-v4-flash",
+            "api_key": "",
+            "api_base": "https://api.deepseek.com"
+        }
+    },
+
+    "prompt_version": "v1",
+    "max_solve_steps": 100,
+    "max_history_steps": 50,
+    "compression_threshold": 8,
+    "command_blacklist": [],
+
+    "tool_config": {
+        "python": {}
+    },
+
+    "semantic_cache": {
+        "enabled": true,
+        "similarity_threshold": 0.92,
+        "max_entries": 500
+    },
+
+    "mcp_server": {},
+
+    "max_solve_cost_usd": 5.0,
+
+    "strategy_search": {
+        "enabled": true,
+        "num_candidates": 3,
+        "trigger_on_stuck": true,
+        "trigger_every_n": 6
+    },
+
+    "self_consistency": {
+        "confidence_threshold": 0.6,
+        "voter_model": "voter",
+        "deep_analysis_model": "deep_voter",
+        "temperature": 0.7
+    },
+
+    "multi_agent": {
+        "enabled": true,
+        "commander_llm": "solve_agent",
+        "task_llm": "solve_agent",
+        "max_rounds": 8
+    },
+
+    "tot": {
+        "enabled": true,
+        "beam_width": 2,
+        "candidate_count": 5,
+        "max_depth": 20,
+        "review_interval": 3,
+        "candidate_temperature": 0.8
+    },
+
+    "mcts": {
+        "enabled": false,
+        "iterations": 15,
+        "exploration_constant": 1.0,
+        "max_depth": 20,
+        "candidate_count": 3
+    }
+}

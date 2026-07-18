@@ -58,7 +58,7 @@ _PS_COMMANDS = {
     "find_passwords": (
         "Get-ChildItem -Path C:\\ -Include *.txt,*.ini,*.cfg,*.conf,*.config,*.xml -File -Recurse "
         "-ErrorAction SilentlyContinue | Select-String -Pattern '(password|passwd|pwd|secret|key|token)' "
-        "-SimpleMatch | Select-Object -First 30 Path,Line"
+        "| Select-Object -First 30 Path,Line"
     ),
     "find_sensitive_files": (
         "Get-ChildItem -Path C:\\Users\\ -Include *.pem,*.ppk,*.key,*.pfx,*.p12,*.kdbx,*.rdp -File "
@@ -158,6 +158,10 @@ def _build_script(commands: list, method: str = "base64") -> str:
 class PowerShellTools(BaseTool):
     """PowerShell 渗透工具 — Windows 系统侦查、凭据发现、防御检测。"""
 
+    @property
+    def tags(self):
+        return ("windows", "pentest", "shell")
+
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "list")
 
@@ -235,6 +239,14 @@ class PowerShellTools(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "PowerShell 工具的结构化结果",
+                    "fields": {
+                        "command_category": "str # 命令类别 (system/users/network/files/defense/domain)",
+                        "encoded_command": "str # Base64 编码命令",
+                        "commands_list": "list # 可用命令模板列表 (list action)",
+                    },
                 },
             },
         }

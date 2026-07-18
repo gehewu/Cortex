@@ -31,7 +31,9 @@ def _jwt_decode(token: str) -> str:
     """解码 JWT 的 header 和 payload（不验证签名）。"""
     try:
         parts = token.split(".")
-        if len(parts) != 3:
+        if len(parts) == 2:
+            parts.append("")  # 补空签名段（none 算法可能省略尾点）
+        elif len(parts) != 3:
             return "错误: 不是有效的 JWT 格式（应为 header.payload.signature）"
 
         header_json = _b64url_decode(parts[0])
@@ -88,13 +90,19 @@ def _jwt_forge(payload_str: str, secret: str = "", alg: str = "HS256") -> str:
     payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
     message = f"{header_b64}.{payload_b64}"
 
-    if alg == "none":
+    if alg.lower() == "none":
+        # RFC 7519 规范: alg 值应为小写 "none"
+        header = {"alg": "none", "typ": "JWT"}
+        header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode())
+        message = f"{header_b64}.{payload_b64}"
         signature = ""
     elif alg.startswith("HS"):
         hash_func = alg.replace("HS", "sha").lower()
+        hash_obj = getattr(hashlib, hash_func, None)
+        if hash_obj is None:
+            return f"错误: 不支持的哈希算法 {hash_func} (来自 JWT 算法 {alg})"
         sig = hmac.new(
-            secret.encode(), message.encode(),
-            getattr(hashlib, hash_func, hashlib.sha256)
+            secret.encode(), message.encode(), hash_obj
         ).digest()
         signature = _b64url_encode(sig)
     else:
@@ -115,6 +123,16 @@ def _jwt_brute_force(token: str, wordlist_path: str) -> str:
     message = f"{parts[0]}.{parts[1]}"
     target_sig = _b64url_decode(parts[2])
 
+    # 在循环外解析 alg 动态选哈希
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+    except Exception as e:
+        return f"解析 header 失败: {e}"
+    alg = header.get("alg", "HS256")
+    hash_name = {"HS256": "sha256", "HS384": "sha384", "HS512": "sha512"}.get(alg)
+    if hash_name is None:
+        return f"错误: 不支持爆破算法 {alg}（仅对称 HS256/HS384/HS512）"
+
     total = 0
     try:
         with open(wordlist_path, "r", encoding="utf-8", errors="replace") as f:
@@ -123,8 +141,10 @@ def _jwt_brute_force(token: str, wordlist_path: str) -> str:
                 if not secret:
                     continue
                 total += 1
-                sig = hmac.new(secret.encode(), message.encode(), hashlib.sha256).digest()
-                if sig == target_sig:
+                sig = hmac.new(
+                    secret.encode(), message.encode(), getattr(hashlib, hash_name)
+                ).digest()
+                if hmac.compare_digest(sig, target_sig):
                     return f"找到密钥: {secret}\n(尝试了 {total} 个密码)"
 
                 if total % 10000 == 0:
@@ -190,6 +210,10 @@ def _jwt_vulnerability_scan(token: str) -> str:
 
 class JwtTools(BaseTool):
     """JWT 工具集 — 解析、伪造、密钥爆破、漏洞检测。"""
+
+    @property
+    def tags(self):
+        return ("web", "crypto", "token", "exploit")
 
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "decode")
@@ -265,6 +289,15 @@ class JwtTools(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "JWT 分析的结构化结果",
+                    "fields": {
+                        "algorithm": "str # HS256/RS256/none 等",
+                        "is_vulnerable": "bool # 是否存在已知漏洞",
+                        "header_fields": "list # JWT Header 字段",
+                        "payload_fields": "list # JWT Payload 关键字段",
+                    },
                 },
             },
         }

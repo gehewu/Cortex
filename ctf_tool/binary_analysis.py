@@ -26,15 +26,16 @@ def _check_elf_protections(path: str) -> str:
     lines = [f"文件: {path}"]
     elf_class = "32-bit" if head[4] == 1 else "64-bit" if head[4] == 2 else "未知"
     endian = "小端" if head[5] == 1 else "大端" if head[5] == 2 else "未知"
+    efmt = "<" if head[5] == 1 else ">"
     osabi_map = {0: "System V", 3: "Linux", 9: "FreeBSD"}
     osabi = osabi_map.get(head[7], f"未知(0x{head[7]:02x})")
 
     lines.append(f"架构: {elf_class}, {endian}, {osabi}")
 
     # 读取程序头
-    e_phoff = struct.unpack_from("<I", head, 0x1C)[0] if elf_class.startswith("32") else struct.unpack_from("<Q", head, 0x20)[0]
-    e_phentsize = struct.unpack_from("<H", head, 0x2A if elf_class.startswith("32") else 0x36)[0]
-    e_phnum = struct.unpack_from("<H", head, 0x2C if elf_class.startswith("32") else 0x38)[0]
+    e_phoff = struct.unpack_from(efmt + "I", head, 0x1C)[0] if elf_class.startswith("32") else struct.unpack_from(efmt + "Q", head, 0x20)[0]
+    e_phentsize = struct.unpack_from(efmt + "H", head, 0x2A if elf_class.startswith("32") else 0x36)[0]
+    e_phnum = struct.unpack_from(efmt + "H", head, 0x2C if elf_class.startswith("32") else 0x38)[0]
 
     head_size = 64 if elf_class.startswith("64") else 52
     try:
@@ -62,11 +63,11 @@ def _check_elf_protections(path: str) -> str:
         if ph_offset + e_phentsize > len(data):
             break
         if elf_class.startswith("64"):
-            p_type = struct.unpack_from("<I", data, ph_offset)[0]
-            p_flags = struct.unpack_from("<I", data, ph_offset + 4)[0]
+            p_type = struct.unpack_from(efmt + "I", data, ph_offset)[0]
+            p_flags = struct.unpack_from(efmt + "I", data, ph_offset + 4)[0]
         else:
-            p_type = struct.unpack_from("<I", data, ph_offset)[0]
-            p_flags = struct.unpack_from("<I", data, ph_offset + 24)[0]
+            p_type = struct.unpack_from(efmt + "I", data, ph_offset)[0]
+            p_flags = struct.unpack_from(efmt + "I", data, ph_offset + 24)[0]
 
         # PT_GNU_STACK = 0x6474e551
         if p_type == 0x6474e551:
@@ -77,7 +78,7 @@ def _check_elf_protections(path: str) -> str:
         ph_offset += e_phentsize
 
     # PIE 检测: 通过 e_type (ET_DYN = 3 表示 PIE)
-    e_type = struct.unpack_from("<H", data, 16)[0]
+    e_type = struct.unpack_from(efmt + "H", data, 16)[0]
     protections["PIE"]["enabled"] = (e_type == 3)
 
     # Canary 检测: 搜索 __stack_chk_fail 字符串
@@ -210,20 +211,21 @@ def _identify_arch(path: str) -> str:
     if head[:4] == b"\x7fELF":
         cls = "32-bit" if head[4] == 1 else "64-bit" if head[4] == 2 else "未知"
         endian = "小端" if head[5] == 1 else "大端"
+        efmt = "<" if head[5] == 1 else ">"
         osabi_map = {0: "System V", 1: "HP-UX", 2: "NetBSD", 3: "Linux",
                      6: "Solaris", 9: "FreeBSD", 12: "AROS"}
         osabi = osabi_map.get(head[7], f"未知(0x{head[7]:02x})")
         e_type_map = {0: "NONE", 1: "REL (可重定位)", 2: "EXEC (可执行)",
                       3: "DYN (共享库/PIE)", 4: "CORE"}
-        e_type = e_type_map.get(struct.unpack_from("<H", head, 16)[0], "未知")
+        e_type = e_type_map.get(struct.unpack_from(efmt + "H", head, 16)[0], "未知")
 
         # 指令集 (e_machine)
-        e_machine = struct.unpack_from("<H", head, 18)[0]
+        e_machine = struct.unpack_from(efmt + "H", head, 18)[0]
         machine_map = {
             0: "无", 2: "SPARC", 3: "x86", 8: "MIPS", 20: "PowerPC",
             21: "PowerPC64", 40: "ARM", 43: "SPARC v9", 50: "IA-64",
             62: "x86-64", 183: "AArch64", 243: "RISC-V",
-            0xF7: "BPF", 0x28: "SuperH"
+            0xF7: "BPF", 0x2A: "SuperH"
         }
         machine = machine_map.get(e_machine, f"未知 (0x{e_machine:04x})")
 
@@ -237,9 +239,9 @@ def _identify_arch(path: str) -> str:
 
         # 入口点
         if cls.startswith("64"):
-            entry = struct.unpack_from("<Q", head, 0x18)[0]
+            entry = struct.unpack_from(efmt + "Q", head, 0x18)[0]
         else:
-            entry = struct.unpack_from("<I", head, 0x18)[0]
+            entry = struct.unpack_from(efmt + "I", head, 0x18)[0]
         lines.append(f"入口点: 0x{entry:x}")
 
     # PE
@@ -369,6 +371,17 @@ class BinaryAnalysisTool(BaseTool):
                         },
                     },
                     "required": ["action"],
+                },
+                "x-returns": {
+                    "description": "二进制/PWN 分析的结构化结果",
+                    "fields": {
+                        "arch": "str # 架构 (x86/x86_64/arm/mips)",
+                        "has_nx": "bool # NX 保护",
+                        "has_canary": "bool # Stack Canary",
+                        "has_pie": "bool # PIE 保护",
+                        "has_relro": "bool # RELRO 保护",
+                        "is_packed": "bool # 是否加壳",
+                    },
                 },
             },
         }

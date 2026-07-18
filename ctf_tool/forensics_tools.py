@@ -168,7 +168,7 @@ def _carve_files(path: str, out_dir: str = "carved") -> str:
             # 尝试找文件结束标记
             end = None
             if ext == "png":
-                end_pos = data.find(b"\x00\x00\x00\x00\x00\x00\x00\x00IEND", pos)
+                end_pos = data.find(b"\x00\x00\x00\x00IEND", pos)
                 if end_pos >= 0:
                     end = end_pos + 12  # IEND + CRC
             elif ext == "jpg":
@@ -176,8 +176,12 @@ def _carve_files(path: str, out_dir: str = "carved") -> str:
                 if end_pos >= 0:
                     end = end_pos + 2
             elif ext == "zip":
-                # 找中央目录结尾
-                end = min(pos + 5 * 1024 * 1024, len(data))
+                # 找中央目录结尾 (EOCD)
+                eocd_pos = data.find(b"PK\x05\x06", pos)
+                if eocd_pos != -1:
+                    end = eocd_pos + 22  # EOCD 最少 22 字节
+                else:
+                    end = min(pos + 5 * 1024 * 1024, len(data))  # 兜底
 
             if not end:
                 end = min(pos + 1024 * 1024, len(data))
@@ -380,6 +384,15 @@ class ForensicsTool(BaseTool):
                         },
                     },
                     "required": ["action", "path"],
+                },
+                "x-returns": {
+                    "description": "取证分析的结构化结果",
+                    "fields": {
+                        "protocols_found": "list # 发现的协议 (仅 pcap)",
+                        "files_extracted": "int # 提取文件数 (pcap_extract/carve)",
+                        "suspicious_patterns": "list # 可疑模式 (hex_search)",
+                        "has_exfil_data": "bool # 是否有数据外泄痕迹",
+                    },
                 },
             },
         }

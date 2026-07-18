@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import yaml
 import hashlib
@@ -6,7 +7,7 @@ import importlib
 import inspect
 import logging
 import numpy as np
-from config import Config
+from config import Config, get_project_root
 from typing import Dict, List, Tuple, Optional, Set
 from ctf_tool.base_tool import BaseTool
 from utils.llm_request import LLMRequest
@@ -16,6 +17,122 @@ from litellm import ModelResponse, ChatCompletionMessageToolCall
 from utils.security import init_blacklist
 
 logger = logging.getLogger(__name__)
+
+# ══════════════════════════════════════════════════════════════════════
+# 工具名提取 — 从自然语言文本中识别被提及的工具名（迁移自 dynamic_resolver）
+# ══════════════════════════════════════════════════════════════════════
+
+# 常见渗透测试工具名 → 命令行调用名映射
+_KNOWN_TOOLS: Dict[str, str] = {
+    # Web 测试
+    "sqlmap": "sqlmap", "burpsuite": "burpsuite", "burp": "burpsuite",
+    "dirb": "dirb", "gobuster": "gobuster", "ffuf": "ffuf", "wfuzz": "wfuzz",
+    "nikto": "nikto", "whatweb": "whatweb", "wpscan": "wpscan",
+    "joomscan": "joomscan", "droopescan": "droopescan",
+    # 网络扫描
+    "nmap": "nmap", "masscan": "masscan", "rustscan": "rustscan",
+    "netcat": "nc", "nc": "nc", "socat": "socat",
+    # 漏洞利用
+    "metasploit": "msfconsole", "msf": "msfconsole", "msfvenom": "msfvenom",
+    "searchsploit": "searchsploit", "exploitdb": "searchsploit",
+    # 密码攻击
+    "hydra": "hydra", "john": "john", "hashcat": "hashcat",
+    "medusa": "medusa", "hash-identifier": "hash-identifier",
+    # 嗅探/代理
+    "tcpdump": "tcpdump", "tshark": "tshark", "wireshark": "wireshark",
+    "mitmproxy": "mitmproxy", "bettercap": "bettercap", "responder": "responder",
+    # 枚举
+    "enum4linux": "enum4linux", "smbclient": "smbclient", "snmpwalk": "snmpwalk",
+    "onesixtyone": "onesixtyone", "rpcclient": "rpcclient",
+    # 隐写
+    "steghide": "steghide", "zsteg": "zsteg", "binwalk": "binwalk",
+    "foremost": "foremost", "exiftool": "exiftool", "strings": "strings",
+    "file": "file", "xxd": "xxd",
+    # 密码学
+    "openssl": "openssl", "gpg": "gpg", "sage": "sage",
+    "python3": "python3", "python": "python3",
+    # 逆向
+    "gdb": "gdb", "radare2": "radare2", "r2": "radare2", "rizin": "rizin",
+    "objdump": "objdump", "readelf": "readelf", "strace": "strace",
+    "ltrace": "ltrace", "ghidra": "ghidra", "jadx": "jadx",
+    "apktool": "apktool", "dex2jar": "dex2jar",
+    # 杂项
+    "curl": "curl", "wget": "wget", "git": "git", "docker": "docker",
+}
+
+# 常见工具名匹配模式
+_TOOL_PATTERNS = [
+    # 中文：使用/用 X
+    re.compile(r"(?:使用|用|调用|执行|运行|通过|借助)\s*([a-zA-Z][a-zA-Z0-9._-]{0,30})"),
+    # 英文：use/run/try/launch X
+    re.compile(r"\b(?:use|run|try|launch|invoke|call)\s+([a-zA-Z][a-zA-Z0-9._-]{0,30})\b", re.IGNORECASE),
+    # "X 扫描/测试/爆破/分析/枚举"
+    re.compile(r"\b([a-zA-Z][a-zA-Z0-9._-]{0,30})\s*(?:扫描|测试|爆破|分析|枚举|注入|嗅探|抓包|反编译)"),
+]
+
+# 过于通用的英文单词（避免误识别）
+_GENERIC_WORDS = {
+    "the", "this", "that", "and", "for", "can", "you", "get", "set", "new",
+    "all", "one", "two", "our", "how", "now", "not", "out", "will", "with",
+    "from", "your", "have", "been", "were", "they", "them", "then", "than",
+    "some", "just", "also", "very", "much", "many", "more", "most", "make",
+    "made", "like", "into", "over", "such", "only", "other", "each", "every",
+    "both", "few", "after", "before", "between", "through", "during", "about",
+    "above", "below", "under", "again", "once", "here", "there", "where",
+    "which", "what", "when", "would", "could", "should", "need", "want",
+    "see", "know", "think", "take", "give", "find", "tell", "ask", "try",
+    "show", "look", "say", "read", "write", "back", "next", "first", "last",
+    "good", "well", "same", "case", "while", "being", "does", "done", "doing",
+    "still",
+}
+
+
+def extract_tool_mentions(text: str) -> Set[str]:
+    """从自然语言反馈中提取提到的工具名称。
+
+    纯文本解析，不依赖 SSH。返回工具名集合（小写）。
+    """
+    mentioned: Set[str] = set()
+
+    # 模式匹配
+    for pattern in _TOOL_PATTERNS:
+        for m in pattern.finditer(text):
+            name = m.group(1).lower()
+            if name in _GENERIC_WORDS:
+                continue
+            mentioned.add(name)
+
+    # 已知工具名直接匹配
+    lower_text = text.lower()
+    for known_name in _KNOWN_TOOLS:
+        if known_name in lower_text:
+            mentioned.add(known_name)
+
+    return mentioned
+
+
+# 阶段-标签映射：解题阶段 → 语义相关的工具标签
+_PHASE_TAG_MAP = {
+    "recon": {"scanning", "network", "analysis", "forensics", "file",
+              "web", "classification", "meta", "identification"},
+    "exploit": {"exploit", "attack", "vulnerability", "pwn", "binary",
+                "template", "token", "shell", "crypto", "remote"},
+}
+
+# 类别-标签映射：CTF 题目分类 → 语义相关的工具标签
+_CATEGORY_TAG_MAP = {
+    "web": {"web", "network", "scanning", "vulnerability", "template", "token"},
+    "crypto": {"crypto", "encoding", "attack", "identification"},
+    "pwn": {"pwn", "binary", "exploit"},
+    "reverse": {"reverse", "binary", "analysis"},
+    "forensics": {"forensics", "analysis", "file", "network"},
+    "stego": {"stego", "image", "audio"},
+    "misc": {"misc", "encoding", "analysis", "classification"},
+    "osint": {"web", "network", "scanning"},
+    "mobile": {"android", "reverse", "mobile"},
+    "pentest": {"web", "network", "scanning", "vulnerability", "exploit",
+                "shell", "windows", "remote", "pentest"},
+}
 
 
 class ToolUtils:
@@ -32,7 +149,9 @@ class ToolUtils:
         self.local_function_configs = [] # 本地工具配置 (默认全注入)
         self.mcp_function_configs = []   # MCP工具配置 (需要检索)
 
-        prompt_path = f"./prompts/{self.config.get('prompt_version', 'v1')}/prompt.yaml"
+        prompt_version = self.config.get("prompt_version", "v1")
+        prompt_dir = os.path.join(get_project_root(), "prompts", prompt_version)
+        prompt_path = os.path.join(prompt_dir, "prompt.yaml")
         with open(prompt_path, "r", encoding="utf-8") as f:
             self.prompt: dict = yaml.safe_load(f)
 
@@ -41,17 +160,11 @@ class ToolUtils:
         init_blacklist(blacklist_rules)
         logger.info("命令安全黑名单已初始化 (%s 条规则)", len(blacklist_rules) if blacklist_rules else "默认")
 
-        self.env = Environment(loader=FileSystemLoader("."))
+        self.env = Environment(loader=FileSystemLoader(prompt_dir))
 
-        # 向量缓存文件
-        self.embeddings_cache_file = os.path.join(
-            os.path.dirname(__file__), "..", "tool_embeddings_cache.json"
-        )
+        # 向量缓存：从 SQLite tool_embeddings 表加载（替代旧 JSON 文件）
         self._MAX_CACHED_TOOLS = 500  # 最多缓存 500 个工具向量
         self.tool_embeddings_map = self._load_embeddings_cache()
-
-        # 动态工具解析器（延迟初始化，避免无 SSH 配置时创建无用连接）
-        self._dynamic_resolver = None
 
     def _calculate_tool_hash(self, tool_config: Dict) -> str:
         """计算单个工具配置的哈希值，用于判断描述是否变更"""
@@ -64,33 +177,39 @@ class ToolUtils:
         return hashlib.md5(json.dumps(info, sort_keys=True).encode()).hexdigest()
 
     def _load_embeddings_cache(self) -> Dict:
-        """加载向量缓存，超过上限时截断。"""
-        if os.path.exists(self.embeddings_cache_file):
-            try:
-                file_size = os.path.getsize(self.embeddings_cache_file)
-                if file_size > 10 * 1024 * 1024:  # >10MB 跳过
-                    logger.warning("向量缓存文件过大 (%.1fMB)，跳过加载", file_size / 1024 / 1024)
-                    return {}
-                with open(self.embeddings_cache_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if len(data) > self._MAX_CACHED_TOOLS:
-                    logger.warning("向量缓存条目过多 (%d)，截断至 %d", len(data), self._MAX_CACHED_TOOLS)
-                    keys = list(data.keys())[-self._MAX_CACHED_TOOLS:]
-                    return {k: data[k] for k in keys}
-                return data
-            except Exception as e:
-                logger.warning(f"加载向量缓存失败: {e}")
-        return {}
+        """从 SQLite tool_embeddings 表加载向量缓存，超过上限时截断。"""
+        try:
+            from utils.database import get_db
+            data = get_db().load_tool_embeddings()
+            if len(data) > self._MAX_CACHED_TOOLS:
+                logger.warning("向量缓存条目过多 (%d)，截断至 %d",
+                               len(data), self._MAX_CACHED_TOOLS)
+                keys = list(data.keys())[-self._MAX_CACHED_TOOLS:]
+                data = {k: data[k] for k in keys}
+            return data
+        except Exception as e:
+            logger.warning(f"加载向量缓存失败: {e}")
+            return {}
 
     def _save_embeddings_cache(self):
-        """保存向量缓存，超过上限时修剪。"""
+        """把内存中的工具向量逐条 upsert 到 SQLite tool_embeddings 表。
+
+        单工具 upsert 而非批量 dump，避免每次更新都重写整个缓存。
+        工具数量有限（<500），upsert 开销可忽略。
+        """
         try:
+            from utils.database import get_db
+            db = get_db()
             data = self.tool_embeddings_map
             if len(data) > self._MAX_CACHED_TOOLS:
                 keys = list(data.keys())[-self._MAX_CACHED_TOOLS:]
                 data = {k: data[k] for k in keys}
-            with open(self.embeddings_cache_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
+            for tool_name, cached in data.items():
+                db.upsert_tool_embedding(
+                    tool_name=tool_name,
+                    tool_hash=cached.get("hash", ""),
+                    embedding=cached.get("embedding", []),
+                )
         except Exception as e:
             logger.error(f"保存向量缓存失败: {e}")
 
@@ -135,6 +254,113 @@ class ToolUtils:
         if has_updates:
             self._save_embeddings_cache()
             logger.info("工具向量缓存已更新")
+
+    def _ensure_all_tool_embeddings(self):
+        """确保所有工具（本地 + MCP）都有向量缓存。
+
+        首次调用时计算本地工具向量并写入缓存文件，后续调用命中缓存。
+        """
+        all_configs = self.local_function_configs + self.mcp_function_configs
+        has_updates = False
+        for config in all_configs:
+            tool_name = config["function"]["name"]
+            description = config["function"].get("description", "")
+            text_to_embed = f"{tool_name}: {description}"
+            current_hash = self._calculate_tool_hash(config)
+
+            cached_data = self.tool_embeddings_map.get(tool_name)
+            if not cached_data or cached_data.get("hash") != current_hash:
+                embedding = self._get_embedding(text_to_embed)
+                if embedding:
+                    self.tool_embeddings_map[tool_name] = {
+                        "hash": current_hash,
+                        "embedding": embedding,
+                        "text": text_to_embed,
+                    }
+                    has_updates = True
+
+        if has_updates:
+            self._save_embeddings_cache()
+
+    @staticmethod
+    def _compute_tag_boost(tool_config: dict, phase: str = "", category: str = "") -> float:
+        """基于阶段和类别的标签提升分数 [0.0, 1.0]。
+
+        Args:
+            tool_config: 工具配置 dict（含 function.tags）
+            phase: 当前解题阶段（recon / exploit）
+            category: 题目分类（web / crypto / pwn / ...）
+
+        Returns:
+            0.0 ~ 1.0 的提升分数，为空时返回 0.0（向后兼容）
+        """
+        tags = tool_config.get("function", {}).get("tags", [])
+        if not tags:
+            return 0.0
+        tags_set = set(tag.lower() for tag in tags)
+        score = 0.0
+        if phase:
+            phase_tags = _PHASE_TAG_MAP.get(phase.lower(), set())
+            if phase_tags and tags_set & phase_tags:
+                score += 0.5
+        if category:
+            cat_tags = _CATEGORY_TAG_MAP.get(category.lower(), set())
+            if cat_tags and tags_set & cat_tags:
+                score += 0.5
+        return min(score, 1.0)
+
+    def filter_tools_by_relevance(self, query: str, top_k: int = 12,
+                                  always_include: Optional[Set[str]] = None,
+                                  phase: str = "",
+                                  category: str = "") -> List[Dict]:
+        """根据当前上下文向量检索最相关的 top_k 个工具。
+
+        Args:
+            query: 当前上下文文本（思考内容/状态描述）
+            top_k: 返回的工具数量上限
+            always_include: 强制包含的工具名集合（最近使用的工具等）
+            phase: 当前解题阶段（recon/exploit），用于标签提升
+            category: 题目分类（web/crypto/pwn/...），用于标签提升
+
+        Returns:
+            按相似度降序排列的工具配置列表。embedding 失败时返回全部工具。
+        """
+        self._ensure_all_tool_embeddings()
+
+        query_embedding = self._get_embedding(query)
+        if not query_embedding:
+            logger.warning("无法获取查询向量，回退到全量工具注入")
+            return self.local_function_configs + self.mcp_function_configs
+
+        always = always_include or set()
+        all_configs = self.local_function_configs + self.mcp_function_configs
+        scored = []
+        forced = []
+
+        for config in all_configs:
+            tool_name = config["function"]["name"]
+            if tool_name in always:
+                forced.append(config)
+                continue
+            cached = self.tool_embeddings_map.get(tool_name)
+            if cached and "embedding" in cached:
+                sim = self._cosine_similarity(query_embedding, cached["embedding"])
+                tag_boost = self._compute_tag_boost(config, phase, category)
+                adjusted = sim * 0.7 + tag_boost * 0.3
+                scored.append((adjusted, config))
+            else:
+                scored.append((0.0, config))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        remaining_slots = top_k - len(forced)
+        top_scored = [config for _, config in scored[:max(0, remaining_slots)]]
+
+        result = forced + top_scored
+        logger.info(
+            "工具筛选: %d → %d (强制=%d 向量=%d)",
+            len(all_configs), len(result), len(forced), len(top_scored),
+        )
+        return result
 
     def load_tools(self) -> Tuple[Dict, list]:
         """
@@ -207,9 +433,21 @@ class ToolUtils:
         if self.mcp_function_configs:
             self._update_mcp_embeddings()
 
+        # 5.4: 注册持久化的 LLM 自主生成工具
+        self._register_generated_tools()
+
         # 返回所有工具供 invoke 使用，列表返回全部以防万一
         all_configs = self.local_function_configs + self.mcp_function_configs
         return self.tools, all_configs
+
+    def _register_generated_tools(self):
+        """注册之前 LLM 自主生成的持久化工具。"""
+        try:
+            from agent.dynamic_tool_generator import DynamicToolGenerator
+            gen = DynamicToolGenerator()
+            gen.register_to(self)
+        except Exception as e:
+            logger.debug("注册生成工具失败 (可忽略): %s", e)
 
     # ── MCP 连接辅助 ─────────────────────────────────────────────
     def _connect_mcp_server(self, server_name: str, server_config: dict):
@@ -239,37 +477,21 @@ class ToolUtils:
             logger.error(f"懒加载MCP服务器失败 [{server_name}]: {e}")
             return False
 
-    # ── 动态工具解析器 ────────────────────────────────────────────
-    def _get_dynamic_resolver(self):
-        if self._dynamic_resolver is None:
-            from utils.dynamic_resolver import DynamicToolResolver
-            ssh_cfg = self.config.get("tool_config", {}).get("ssh_shell", {})
-            self._dynamic_resolver = DynamicToolResolver(ssh_cfg)
-        return self._dynamic_resolver
-
+    # ── 动态工具注入（MCP 懒加载 + LLM 生成工具注册） ───────────────
     def inject_dynamic_tools(self, tool_names: Set[str], query: str = ""):
-        """根据用户反馈中的工具名，动态发现并注入远程/MCP工具。
+        """根据用户反馈中的工具名，按需加载匹配的懒加载 MCP 服务。
+
+        历史背景: 原包含 SSH 远程工具发现，现已移除（项目直接运行于 Kali）。
+        保留 MCP 懒加载匹配逻辑。
 
         这个方法在用户提到具体工具名时被调用，会：
-        1. 检查 SSH 远程服务器上是否存在该工具
-        2. 检查是否有匹配的懒加载 MCP 服务
-        3. 将发现的工具注入到当前会话的工具列表
+        1. 检查是否有匹配的懒加载 MCP 服务
+        2. 将匹配的 MCP 服务按需连接并注入到当前会话的工具列表
+
+        注意: LLM 自主生成工具通过直接写入 _dynamic_tool_map 注册，
+              不经由本方法。
         """
-        resolver = self._get_dynamic_resolver()
-
-        # 1. SSH 远程工具发现
-        if resolver.has_ssh:
-            resolved = resolver.resolve(tool_names)
-            for cfg in resolved:
-                tname = cfg["function"]["name"]
-                if tname not in self._dynamic_tool_map:
-                    self._dynamic_tool_map[tname] = {
-                        "cfg": cfg,
-                        "remote_cmd": cfg["function"].get("_remote_cmd", ""),
-                    }
-                    logger.info(f"动态工具已注入: {tname}")
-
-        # 2. 懒加载 MCP 服务匹配
+        # 懒加载 MCP 服务匹配
         lower_names = {n.lower() for n in tool_names}
         for svc_name in list(self._lazy_mcp_servers.keys()):
             if svc_name.lower() in lower_names:
@@ -278,56 +500,8 @@ class ToolUtils:
                     logger.info(f"MCP服务已按需加载: {svc_name}")
 
     def get_dynamic_function_configs(self) -> List[dict]:
-        """获取所有已注入的动态工具配置。"""
+        """获取所有已注入的动态工具配置（含 LLM 自主生成的工具）。"""
         return [d["cfg"] for d in self._dynamic_tool_map.values()]
-
-    def execute_dynamic_tool(self, tool_name: str, arguments: dict) -> Optional[str]:
-        """执行动态/远程工具。返回执行结果，如果不是动态工具返回 None。"""
-        if tool_name not in self._dynamic_tool_map:
-            return None
-
-        info = self._dynamic_tool_map[tool_name]
-        remote_cmd = info.get("remote_cmd", "")
-        content = arguments.get("content", "")
-
-        full_cmd = f"{remote_cmd} {content}" if content else remote_cmd
-
-        # 安全检查
-        from utils.security import get_blacklist
-        try:
-            get_blacklist().check_or_raise(full_cmd)
-        except Exception as e:
-            return f"命令被安全策略拦截: {e}"
-
-        ssh_cfg = self._get_dynamic_resolver()._ssh_config
-        host = ssh_cfg.get("host", "127.0.0.1")
-        port = ssh_cfg.get("port", 22)
-        username = ssh_cfg.get("username", "")
-        password = ssh_cfg.get("password", "")
-
-        try:
-            import paramiko
-        except ImportError:
-            return "错误: paramiko 未安装，无法执行远程工具"
-
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.WarningPolicy())
-        try:
-            client.connect(
-                hostname=host, port=port, username=username, password=password,
-                timeout=10, allow_agent=False, look_for_keys=False,
-            )
-            _, stdout, stderr = client.exec_command(full_cmd, timeout=30)
-            out = stdout.read().decode("utf-8", errors="replace")
-            err = stderr.read().decode("utf-8", errors="replace")
-            return (out + "\n" + err).strip() or "(无输出)"
-        except Exception as e:
-            return f"远程工具执行失败 [{tool_name}]: {e}"
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
 
     # ── 工具推荐 ──────────────────────────────────────────────────
     def recommend_tools(self, query: str, top_k: int = 3,
@@ -421,39 +595,94 @@ class ToolUtils:
 
     @staticmethod
     def parse_tool_response(response: ModelResponse) -> Dict:
-        """统一解析工具调用响应"""
-        message = response.choices[0].message
-        func_name = None
-        
-        if hasattr(message, "tool_calls") and message.tool_calls:
-            tool_call: ChatCompletionMessageToolCall = message.tool_calls[0]
-            func_name = tool_call.function.name
-            try:
-                args = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError as e:
-                args = fix_json_with_llm(tool_call.function.arguments, e)
-        else:
-            content = message.content.strip()
-            try:
-                data = json.loads(content)
-            except json.JSONDecodeError as e:
-                logger.warning("无法直接解析JSON，尝试修复")
-                content = fix_json_with_llm(content, e)
-                try:
-                    data = json.loads(content)
-                except Exception:
-                    return {}
-            
-            if "tool_calls" in data and data["tool_calls"]:
-                tool_call = data["tool_calls"][0]
-                func_name = tool_call.get("name")
-                args = tool_call.get("arguments", {})
-            else:
-                return {}
+        """统一解析工具调用响应（单工具，向后兼容）。"""
+        calls = ToolUtils.parse_tool_calls(response)
+        return calls[0] if calls else {}
 
-        logger.info(f"使用工具: {func_name}")
-        logger.info(f"参数: {args}")
-        return {"tool_name": func_name, "arguments": args}
+    @staticmethod
+    def _parse_xml_tool_calls(content: str) -> List[Dict]:
+        """从 XML 格式解析工具调用（v2 prompt 输出格式）。
+
+        格式: <tool_calls><tool_call name="..."><arg key="...">val</arg></tool_call></tool_calls>
+        """
+        import xml.etree.ElementTree as ET
+        import re
+        # 提取 <tool_calls> 块（可能被思考文本包围）
+        m = re.search(r'<tool_calls>(.*?)</tool_calls>', content, re.DOTALL)
+        if not m:
+            return []
+        try:
+            root = ET.fromstring("<tool_calls>" + m.group(1) + "</tool_calls>")
+        except ET.ParseError:
+            return []
+        result = []
+        for tc in root.findall("tool_call"):
+            name = tc.get("name", "")
+            args = {}
+            for arg in tc.findall("arg"):
+                key = arg.get("key", "")
+                val = arg.text or ""
+                args[key] = val.strip()
+            if name:
+                result.append({"tool_name": name, "arguments": args})
+        return result
+
+    @staticmethod
+    def parse_tool_calls(response: ModelResponse) -> List[Dict]:
+        """解析工具调用响应，返回工具调用列表。支持原生 tool_calls / JSON / XML。"""
+        message = response.choices[0].message
+
+        # 1. 原生 tool_calls（兼容模式）
+        if hasattr(message, "tool_calls") and message.tool_calls:
+            result = []
+            for tc in message.tool_calls:
+                func_name = tc.function.name
+                try:
+                    args = json.loads(tc.function.arguments)
+                except json.JSONDecodeError as e:
+                    try:
+                        args = fix_json_with_llm(tc.function.arguments, e)
+                    except Exception:
+                        args = {}
+                result.append({"tool_name": func_name, "arguments": args})
+            return result
+
+        content = message.content.strip()
+
+        # 2. 尝试 JSON 解析（优先）
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as e:
+            try:
+                content = fix_json_with_llm(content, e)
+                data = json.loads(content)
+            except Exception:
+                data = None
+
+        if data is not None:
+            # 2a. tool_calls 数组格式
+            if "tool_calls" in data and isinstance(data["tool_calls"], list):
+                result = []
+                for tc in data["tool_calls"]:
+                    result.append({
+                        "tool_name": tc.get("name") or tc.get("tool_name", ""),
+                        "arguments": tc.get("arguments", {}),
+                    })
+                return result
+
+            # 2b. 向后兼容：单工具格式
+            if "name" in data or "tool_name" in data:
+                return [{
+                    "tool_name": data.get("name") or data.get("tool_name", ""),
+                    "arguments": data.get("arguments", {}),
+                }]
+
+        # 3. 回退 XML 解析
+        xml_calls = ToolUtils._parse_xml_tool_calls(content)
+        if xml_calls:
+            return xml_calls
+
+        return []
 
     def output_summary(
         self, tool_name: str, tool_arg: str, think: str, tool_output: str

@@ -34,10 +34,10 @@ MAGIC_SIGNATURES: List[Tuple[bytes, int, str, str]] = [
     (b"\xfd7zXZ\x00", 0, ".xz", "XZ 压缩文件"),
     (b"7z\xbc\xaf\x27\x1c", 0, ".7z", "7z 压缩包"),
     (b"\xca\xfe\xba\xbe", 0, ".class", "Java Class 文件"),
-    (b"\xcf\xfa\xed\xfe", 0, "", "Mach-O 可执行文件 (32位)"),
+    (b"\xcf\xfa\xed\xfe", 0, "", "Mach-O 64-bit (reversed)"),
     (b"\xce\xfa\xed\xfe", 0, "", "Mach-O 可执行文件 (反向 32位)"),
     (b"\xfe\xed\xfa\xcf", 0, "", "Mach-O 可执行文件 (64位)"),
-    (b"\xfe\xed\xfa\xce", 0, "", "Mach-O 可执行文件 (反向 64位)"),
+    (b"\xfe\xed\xfa\xce", 0, "", "Mach-O 32-bit"),
     (b"\x7fELF", 0, "", "ELF 可执行文件"),
     (b"MZ", 0, ".exe", "PE 可执行文件 (Windows)"),
     (b"\x4d\x53\x43\x46", 0, ".cab", "CAB 压缩包"),
@@ -52,14 +52,14 @@ MAGIC_SIGNATURES: List[Tuple[bytes, int, str, str]] = [
     (b"OggS", 0, ".ogg", "OGG 音频"),
     (b"\x00\x01\x00\x00\x00", 0, ".ttf", "TTF 字体"),
     (b"OTTO", 0, ".otf", "OTF 字体"),
-    (b"d8a5f8c6", 0, ".swf", "SWF 文件"),
+    (b"\xd8\xa5\xf8\xc6", 0, ".swf", "SWF 文件"),
     (b"CWS", 0, ".swf", "SWF 文件 (压缩)"),
     (b"FWS", 0, ".swf", "SWF 文件 (未压缩)"),
     (b"\xef\xbb\xbf", 0, "", "UTF-8 BOM 文本"),
+    (b"\xff\xfe\x00\x00", 0, "", "UTF-32 LE 文本"),
     (b"\xff\xfe", 0, "", "UTF-16 LE 文本"),
     (b"\xfe\xff", 0, "", "UTF-16 BE 文本"),
     (b"\x00\x00\xfe\xff", 0, "", "UTF-32 BE 文本"),
-    (b"\xff\xfe\x00\x00", 0, "", "UTF-32 LE 文本"),
 ]
 
 # 最大读取字节数
@@ -78,7 +78,12 @@ def _identify_file(path: str) -> Dict:
         result["description"] = f"读取失败: {e}"
         return result
 
-    result["md5"] = hashlib.md5(head).hexdigest()[:16]
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    result["md5"] = h.hexdigest()
+    result["md5_note"] = ""
     result["magic_hex"] = " ".join(f"{b:02x}" for b in head[:16])
 
     for magic, offset, ext, desc in MAGIC_SIGNATURES:
@@ -133,11 +138,16 @@ def extract_strings(path: str, min_length: int = 4, encoding: str = "all") -> st
             results["ascii"].append(s)
     # UTF-16 strings
     if encoding in ("all", "utf16"):
+        n = str(min_length).encode()
         pattern = re.compile(
-            rb"(?:[\x20-\x7e]\x00){" + str(min_length).encode() + rb",}"
+            rb"(?:[\x20-\x7e]\x00){" + n + rb",}|(?:\x00[\x20-\x7e]){" + n + rb",}"
         )
         for match in pattern.finditer(data):
-            s = match.group().decode("utf-16-le", errors="replace")
+            grp = match.group()
+            if grp[0] == 0:  # BE: \x00 first
+                s = grp.decode("utf-16-be", errors="replace")
+            else:  # LE: char first
+                s = grp.decode("utf-16-le", errors="replace")
             results["utf16"].append(s)
 
     output = []
@@ -236,17 +246,19 @@ def _parse_elf_header(head: bytes) -> List[str]:
         if elf_class == 1:
             lines.append("  架构: 32 位")
             endian = "小端" if head[5] == 1 else "大端"
+            efmt = "<" if head[5] == 1 else ">"
             osabi_map = {0: "System V", 3: "Linux", 9: "FreeBSD"}
             lines.append(f"  字节序: {endian}")
             lines.append(f"  ABI: {osabi_map.get(head[7], f'未知 (0x{head[7]:02x})')}")
             e_type = {0: "NONE", 1: "REL (可重定位)", 2: "EXEC (可执行)", 3: "DYN (共享库)", 4: "CORE"}
-            lines.append(f"  类型: {e_type.get(struct.unpack_from('<H', head, 16)[0], '未知')}")
+            lines.append(f"  类型: {e_type.get(struct.unpack_from(efmt + 'H', head, 16)[0], '未知')}")
         elif elf_class == 2:
             lines.append("  架构: 64 位")
             endian = "小端" if head[5] == 1 else "大端"
+            efmt = "<" if head[5] == 1 else ">"
             lines.append(f"  字节序: {endian}")
             e_type = {0: "NONE", 1: "REL", 2: "EXEC", 3: "DYN", 4: "CORE"}
-            lines.append(f"  类型: {e_type.get(struct.unpack_from('<H', head, 16)[0], '未知')}")
+            lines.append(f"  类型: {e_type.get(struct.unpack_from(efmt + 'H', head, 16)[0], '未知')}")
     except Exception:
         lines.append("  解析失败")
     return lines
@@ -295,6 +307,10 @@ def _search_in_file(path: str, pattern: str, encoding: str = "utf-8") -> str:
 
 class FileAnalyzer(BaseTool):
     """本地文件分析工具 — 类型识别、字符串提取、二进制分析、压缩包浏览。"""
+
+    @property
+    def tags(self):
+        return ("analysis", "file", "forensics")
 
     def execute(self, tool_name: str, arguments: dict) -> str:
         action = arguments.get("action", "identify")
@@ -381,6 +397,15 @@ class FileAnalyzer(BaseTool):
                         },
                     },
                     "required": ["action", "path"],
+                },
+                "x-returns": {
+                    "description": "文件分析的结构化结果",
+                    "fields": {
+                        "file_type": "str # elf/pe/png/jpeg/pdf/zip/text/macho",
+                        "is_packed": "bool # 是否加壳",
+                        "has_embedded": "bool # 是否包含嵌入文件",
+                        "strings_interesting": "list # 感兴趣字符串",
+                    },
                 },
             },
         }

@@ -47,16 +47,16 @@ def _lsb_extract(path: str, channel: str = "rgb", bit_plane: int = 0,
             for c in range(min(3, len(pixel))):
                 bits.append((pixel[c] >> bit_plane) & 1)
 
-    if not msb_first:
-        # LSB first 顺序
-        bits = bits[::-1]
-
     # 转换为字节
     bytes_data = []
-    for i in range(0, len(bits) - 7, 8):
+    for i in range(0, len(bits), 8):
         byte = 0
         for j in range(8):
-            byte = (byte << 1) | bits[i + j]
+            if i + j < len(bits):
+                if msb_first:
+                    byte = (byte << 1) | bits[i + j]      # 首位→bit7
+                else:
+                    byte |= bits[i + j] << j               # 首位→bit0
         bytes_data.append(byte)
 
     # 尝试检测文本
@@ -238,13 +238,13 @@ def _frequency_analysis(path: str) -> str:
     # 检查文件末尾附加数据
     # 对于常见图片格式，查找文件结束标记后的额外数据
     end_markers = [
-        (b"\xff\xd9", "JPEG (FFD9)"),
-        (b"\x00\x00\x00\x00\x00\x00\x00\x00IEND", "PNG (IEND)"),
+        (b"\xff\xd9", "JPEG (FFD9)", 2),
+        (b"\x00\x00\x00\x00IEND", "PNG (IEND)", 12),
     ]
-    for marker, fmt_name in end_markers:
+    for marker, fmt_name, end_off in end_markers:
         pos = data.rfind(marker)
         if pos >= 0:
-            trailing = data[pos + len(marker):]
+            trailing = data[pos + end_off:]
             if len(trailing) > 16:
                 lines.append(f"\n在 {fmt_name} 结束标记后发现 {len(trailing)} 字节额外数据!")
                 lines.append(f"  前 64 字节: {' '.join(f'{b:02x}' for b in trailing[:64])}")
@@ -350,6 +350,15 @@ class StegoTool(BaseTool):
                         },
                     },
                     "required": ["action", "path"],
+                },
+                "x-returns": {
+                    "description": "隐写分析的结构化结果",
+                    "fields": {
+                        "has_hidden_data": "bool # 是否发现隐藏数据",
+                        "stego_method": "str # 隐写方法 (lsb/exif/append/频域)",
+                        "extracted_data": "str # 提取的数据",
+                        "exif_fields": "list # EXIF 关键字段",
+                    },
                 },
             },
         }

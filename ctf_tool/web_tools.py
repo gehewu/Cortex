@@ -1,5 +1,7 @@
 """Web 渗透测试工具集 — 信息侦查、注入检测、漏洞验证。"""
 
+import base64
+import difflib
 import logging
 import re
 import time
@@ -166,6 +168,13 @@ def _check_requests():
     return ""
 
 
+def _req_get(url, **kwargs):
+    """GET 请求 + 智能编码 —— 避免中文乱码。"""
+    r = _requests.get(url, **kwargs)
+    r.encoding = r.apparent_encoding or 'utf-8'
+    return r
+
+
 def _parse_url(url: str):
     if not url.startswith(("http://", "https://")):
         url = "http://" + url
@@ -189,14 +198,9 @@ def _extract_params(url: str) -> List[str]:
 
 def _count_diffs(text1: str, text2: str) -> float:
     """比较两个文本的差异比例 (0-1)。"""
-    if not text1 and not text2:
-        return 0.0
-    shorter = min(len(text1), len(text2))
-    if shorter == 0:
+    if not text1 or not text2:
         return 1.0
-    diffs = sum(1 for a, b in zip(text1[:shorter], text2[:shorter]) if a != b)
-    diffs += abs(len(text1) - len(text2))
-    return diffs / max(len(text1), len(text2))
+    return 1.0 - difflib.SequenceMatcher(None, text1, text2).ratio()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -215,7 +219,7 @@ def _recon(url: str) -> str:
 
     # 1. 主请求 — 响应头 + HTML 分析
     try:
-        r = _requests.get(url, timeout=10, allow_redirects=True)
+        r = _req_get(url, timeout=10, allow_redirects=True)
     except Exception as e:
         return f"连接失败: {e}"
 
@@ -304,8 +308,16 @@ def _recon(url: str) -> str:
     for fname in _SENSITIVE_FILES[:12]:
         try:
             furl = urljoin(base, fname)
-            fr = _requests.get(furl, timeout=5, allow_redirects=False)
+            fr = _req_get(furl, timeout=5, allow_redirects=False)
             if fr.status_code in (200, 301, 302, 401):
+                # 301/302 需跟踪到最终页判断,重定向到 404 不算存在
+                if fr.status_code in (301, 302):
+                    try:
+                        fr_final = _req_get(furl, timeout=5, allow_redirects=True)
+                        if fr_final.status_code == 404:
+                            continue
+                    except Exception:
+                        pass
                 found_files.append(f"  [{fr.status_code}] {furl} ({len(fr.content)}B)")
         except Exception:
             pass
@@ -334,7 +346,7 @@ def _sqli_test(url: str, param: str = "", method: str = "auto") -> str:
 
     # 1. 基线请求
     try:
-        base_r = _requests.get(url, timeout=10)
+        base_r = _req_get(url, timeout=10)
         base_text = base_r.text
         base_size = len(base_r.content)
     except Exception as e:
@@ -352,7 +364,7 @@ def _sqli_test(url: str, param: str = "", method: str = "auto") -> str:
     for probe, label in error_probes:
         try:
             probe_url = _build_url(url, param, f"test{probe}")
-            r = _requests.get(probe_url, timeout=10)
+            r = _req_get(probe_url, timeout=10)
             for pattern, db_type in _SQLI_ERROR_PATTERNS:
                 if re.search(pattern, r.text, re.IGNORECASE):
                     findings.append(f"  [错误型] {label}: {db_type}")
@@ -368,24 +380,41 @@ def _sqli_test(url: str, param: str = "", method: str = "auto") -> str:
     for true_payload, desc in _SQLI_BOOLEAN_PAYLOADS:
         try:
             true_url = _build_url(url, param, true_payload)
-            r_true = _requests.get(true_url, timeout=10)
+            r_true = _req_get(true_url, timeout=10)
             diff_ratio = _count_diffs(base_text, r_true.text)
             size_diff = abs(len(r_true.content) - base_size)
-            if diff_ratio > 0.15 or size_diff > 200:
-                findings.append(f"  [布尔型] {desc}: 响应差异 {diff_ratio:.1%}, {size_diff}B 差异")
+            # true payload 与基线比对后,再发 false payload 确认差异
+            false_payload = "' AND '1'='2"
+            false_url = _build_url(url, param, false_payload)
+            r_false = _req_get(false_url, timeout=10)
+            false_ratio = _count_diffs(base_text, r_false.text)
+            false_size_diff = abs(len(r_false.content) - base_size)
+            # 只有 true 和 false 都有差异才确认 (避免误报)
+            if not (diff_ratio > 0.15 or size_diff > 200):
+                continue  # true 都没变化,不是注入点
+            if not (false_ratio > 0.15 or false_size_diff > 200):
+                continue  # false 没差异,可能是误报
+            findings.append(f"  [布尔型] {desc}: 响应差异 {diff_ratio:.1%}, {size_diff}B 差异 (false 对照 {false_ratio:.1%})")
         except Exception:
             pass
 
     # 4. 时间型盲注
     lines.append("\n--- 时间型盲注 ---")
+    # 基线:发普通请求测平均耗时
+    try:
+        t0 = time.time()
+        _req_get(url, timeout=15)
+        baseline = time.time() - t0
+    except Exception:
+        baseline = 0.0
     for payload, desc in _SQLI_TIME_PAYLOADS:
         try:
             probe_url = _build_url(url, param, payload)
             start = time.time()
-            _requests.get(probe_url, timeout=15)
+            _req_get(probe_url, timeout=15)
             elapsed = time.time() - start
-            if elapsed > 4.0:
-                findings.append(f"  [时间型] {desc}: 响应时间 {elapsed:.1f}s (可能盲注)")
+            if elapsed - baseline > 4:  # 比 baseline 慢 4s 以上
+                findings.append(f"  [时间型] {desc}: 响应时间 {elapsed:.1f}s (基线 {baseline:.1f}s, 可能盲注)")
         except Exception:
             pass
 
@@ -416,11 +445,12 @@ def _xss_test(url: str, param: str = "") -> str:
     for payload, desc in _XSS_PAYLOADS:
         try:
             test_url = _build_url(url, param, payload)
-            r = _requests.get(test_url, timeout=10)
+            r = _req_get(test_url, timeout=10)
+            # 用 payload 本身判断反射,而非前 10 字符
             if payload in r.text:
                 findings.append(f"  [反射] {desc} — Payload 原样回显 (高危)")
-            elif re.search(re.escape(payload[:10]), r.text, re.IGNORECASE):
-                findings.append(f"  [部分反射] {desc} — Payload 部分回显")
+            elif payload.strip('"<>') in r.text:
+                findings.append(f"  [部分反射] {desc} — Payload 部分回显 (去除外层引号/尖括号)")
         except Exception:
             pass
 
@@ -456,7 +486,7 @@ def _cmdi_test(url: str, param: str = "") -> str:
         try:
             test_url = _build_url(url, param, f"test{payload}")
             start = time.time()
-            r = _requests.get(test_url, timeout=15)
+            r = _req_get(test_url, timeout=15)
             elapsed = time.time() - start
 
             # 输出检测
@@ -499,16 +529,22 @@ def _lfi_test(url: str, param: str = "") -> str:
     for payload, desc in _LFI_PAYLOADS:
         try:
             test_url = _build_url(url, param, payload)
-            r = _requests.get(test_url, timeout=10)
+            r = _req_get(test_url, timeout=10)
             for sig in passwd_signatures:
                 if re.search(sig, r.text):
                     findings.append(f"  [LFI] {desc} — 成功读取 /etc/passwd (确认)")
                     break
-            # PHP wrapper base64 检测
+            # PHP wrapper base64 检测 — 先正则提取再解码
             if "base64-encode" in payload:
                 try:
-                    import base64
-                    decoded = base64.b64decode(r.text.strip()).decode("utf-8", errors="replace")
+                    m = re.search(r"[A-Za-z0-9+/=]{20,}", r.text)
+                    if m:
+                        try:
+                            decoded = base64.b64decode(m.group(0)).decode("utf-8", errors="replace")
+                        except Exception:
+                            decoded = r.text
+                    else:
+                        decoded = r.text
                     if "<?php" in decoded or "<?=" in decoded:
                         findings.append(f"  [LFI] {desc} — PHP 源码泄露 ({len(decoded)}B 可读)")
                 except Exception:
@@ -543,8 +579,8 @@ def _ssti_test(url: str, param: str = "") -> str:
     for payload, engine in _SSTI_PAYLOADS:
         try:
             test_url = _build_url(url, param, payload)
-            r = _requests.get(test_url, timeout=10)
-            if "49" in r.text:
+            r = _req_get(test_url, timeout=10)
+            if "49" in r.text and "{{7*7}}" not in r.text:
                 findings.append(f"  [SSTI] {engine} — 表达式 7*7=49 已求值 (确认)")
         except Exception:
             pass
@@ -622,7 +658,7 @@ def _auth_test(url: str) -> str:
 
     # 1. HTTP Basic Auth 默认凭据探测
     try:
-        r = _requests.get(url, timeout=10)
+        r = _req_get(url, timeout=10)
         if r.status_code != 401:
             lines.append("  目标未要求 HTTP Basic Auth — 无需测试")
             return "\n".join(lines)
@@ -632,7 +668,7 @@ def _auth_test(url: str) -> str:
     lines.append("--- HTTP Basic Auth 默认凭据 ---")
     for user, pwd in _DEFAULT_CREDS:
         try:
-            r = _requests.get(url, timeout=10, auth=(user, pwd))
+            r = _req_get(url, timeout=10, auth=(user, pwd))
             if r.status_code == 200:
                 lines.append(f"  ⚠ 成功: {user}:{pwd} (高危)")
                 break
@@ -653,9 +689,18 @@ def _auth_test(url: str) -> str:
     base = f"{parsed.scheme}://{parsed.netloc}"
     for path in admin_paths:
         try:
-            r = _requests.get(urljoin(base, path), timeout=5, allow_redirects=False)
+            full_path = urljoin(base, path)
+            r = _req_get(full_path, timeout=5, allow_redirects=False)
             if r.status_code in (200, 301, 302, 401, 403):
-                found.append(f"  [{r.status_code}] {urljoin(base, path)}")
+                # 301/302 需跟踪到最终页判断,重定向到 404 不算存在
+                if r.status_code in (301, 302):
+                    try:
+                        r_final = _req_get(full_path, timeout=5, allow_redirects=True)
+                        if r_final.status_code == 404:
+                            continue
+                    except Exception:
+                        pass
+                found.append(f"  [{r.status_code}] {full_path}")
         except Exception:
             pass
     if found:
@@ -765,6 +810,18 @@ class WebTools(BaseTool):
                         },
                     },
                     "required": ["action", "url"],
+                },
+                "x-returns": {
+                    "description": "Web 渗透测试的结构化结果",
+                    "fields": {
+                        "vulnerable": "bool # 是否发现漏洞",
+                        "vuln_type": "str # sqli/xss/lfi/ssti/cmdi/upload/idor/ssrf",
+                        "dbms": "str # 数据库类型 (仅 SQLi 相关)",
+                        "injection_type": "str # error_based/boolean_blind/time_blind/union/stacked",
+                        "waf_detected": "bool # 是否检测到 WAF",
+                        "endpoints_found": "list # 发现的端点/路径",
+                        "technologies": "list # 识别技术栈",
+                    },
                 },
             },
         }
